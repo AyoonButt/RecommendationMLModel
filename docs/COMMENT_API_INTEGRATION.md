@@ -76,7 +76,7 @@ cd /mnt/c/Users/ayoon/PycharmProjects/RecommendationMLModel/scripts
 1. ✅ Script detects Spring API on port 8080
 2. ✅ Skips starting separate comment service
 3. ✅ Configures RL Agent to use Spring API endpoints
-4. ✅ Starts Social Service (port 8081) and Core Service (port 5000)
+4. ✅ Starts Core Service (port 5000)
 
 ### **Step 3: Verify Integration**
 ```bash
@@ -104,7 +104,6 @@ graph TB
     
     F[RL Agent] --> B
     G[Core Service :5000] --> F
-    H[Social Service :8081] --> B
     
     I[BERT Analysis] --> C
 ```
@@ -123,7 +122,6 @@ graph TB
     C[Comment Service :8082] --> B
     D[RL Agent] --> C
     E[Core Service :5000] --> D
-    F[Social Service :8081] --> C
 ```
 
 **When to Use:**
@@ -180,13 +178,8 @@ services:
     environment:
       - SPRING_API_URL=http://spring-api:8080
       - COMMENT_SERVICE_URL=http://spring-api:8080  # Same service
-      
-  social-recommendations:
-    image: your-social-service:latest
-    ports:
-      - "8081:8081"
-    environment:
-      - SPRING_API_URL=http://spring-api:8080
+      - SOCIAL_CONTEXT_ENABLED=false
+      - SOCIAL_BOOST_ENABLED=false
 ```
 
 ### **Benefits of Integrated Mode:**
@@ -203,8 +196,8 @@ services:
 **Recommended Setup:**
 1. **Spring API** on port 8080 with comment analysis endpoints
 2. **Core Recommendations** on port 5000 with RL Agent
-3. **Social Recommendations** on port 8081
-4. **RL Agent** fetches comment data from Spring API (port 8080)
+3. **RL Agent** fetches comment data from Spring API (port 8080)
+4. **Social context** is integrated in Core behind feature flags (default off)
 
 **Configuration:**
 ```bash

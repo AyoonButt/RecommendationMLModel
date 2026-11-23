@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Start Microservices Script
-# This script starts all three microservices for local development
+# This script starts the core and comment-analysis microservices for local development
 
 echo "Starting Recommendation System Microservices..."
 
@@ -100,10 +100,6 @@ else
     wait_for_service "Comment Analysis Service" "http://localhost:${COMMENT_SERVICE_PORT:-8082}/health"
 fi
 
-# Start Social Recommendations Service (Port 8081) 
-start_service "social-recommendations" "../services/social-recommendations/social_recommendations_service.py" ${SOCIAL_SERVICE_PORT:-8081}
-wait_for_service "Social Recommendations Service" "http://localhost:${SOCIAL_SERVICE_PORT:-8081}/health"
-
 # Start Core Recommendations Service (Port 5000)
 start_service "core-recommendations" "../services/core-recommendations/core_recommendations_service.py" ${CORE_SERVICE_PORT:-5000}
 wait_for_service "Core Recommendations Service" "http://localhost:${CORE_SERVICE_PORT:-5000}/health"
@@ -113,12 +109,10 @@ echo "🚀 All microservices started successfully!"
 echo ""
 echo "Service endpoints:"
 echo "  Core Recommendations:  http://localhost:${CORE_SERVICE_PORT:-5000}"
-echo "  Social Recommendations: http://localhost:${SOCIAL_SERVICE_PORT:-8081}"
 echo "  Comment Analysis:      http://localhost:${COMMENT_SERVICE_PORT:-8082}"
 echo ""
 echo "Health checks:"
 echo "  curl http://localhost:${CORE_SERVICE_PORT:-5000}/health"
-echo "  curl http://localhost:${SOCIAL_SERVICE_PORT:-8081}/health"
 echo "  curl http://localhost:${COMMENT_SERVICE_PORT:-8082}/health"
 echo ""
 echo "To stop all services, run: ./scripts/stop_microservices.sh"

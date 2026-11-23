@@ -8,8 +8,8 @@ This guide explains how to run the recommendation system microservices and the c
 graph TB
     A[Client] --> B[Spring API :8080]
     B --> C[Core Recommendations :5000]
-    C --> D[Social Recommendations :8081]
-    C --> E[Comment Analysis :8080]
+    C --> E[Comment Analysis :8082]
+    B --> D[Social Context API]
     
     C --> F[RL Agent Embedded]
     F --> G[MetadataEnhancer]
@@ -29,9 +29,8 @@ graph TB
 | Service | Port | Purpose | Dependencies |
 |---------|------|---------|--------------|
 | **Spring API** | 8080 | Main backend API, data storage | PostgreSQL, JWT |
-| **Core Recommendations** | 5000 | ML recommendations with RL | Redis, Two-Tower Model |
-| **Social Recommendations** | 8081 | Social-aware recommendations | Core Service, Comment Service |
-| **Comment Analysis** | 8080 | BERT sentiment analysis | BERT Service |
+| **Core Recommendations** | 5000 | ML recommendations with RL and optional in-core social context | Redis, Two-Tower Model |
+| **Comment Analysis** | 8082 | BERT sentiment analysis | BERT Service |
 
 ## 📋 Prerequisites
 
@@ -56,7 +55,6 @@ cd /mnt/c/Users/ayoon/PycharmProjects/RecommendationMLModel
 
 # Install Python dependencies for each service
 pip install -r services/core-recommendations/requirements.txt
-pip install -r services/social-recommendations/requirements.txt  
 pip install -r services/comment-analysis/requirements.txt
 
 # Install shared components
@@ -79,11 +77,10 @@ chmod +x start_microservices.sh stop_microservices.sh
 
 **What this script does:**
 1. ✅ Checks if Redis is running
-2. ✅ Starts Comment Analysis Service (port 8080)
-3. ✅ Starts Social Recommendations Service (port 8081)
-4. ✅ Starts Core Recommendations Service (port 5000)
-5. ✅ Waits for each service to be ready
-6. ✅ Provides health check URLs
+2. ✅ Starts Comment Analysis Service (port 8082) when Spring API integration is unavailable
+3. ✅ Starts Core Recommendations Service (port 5000)
+4. ✅ Waits for each service to be ready
+5. ✅ Provides health check URLs
 
 ### **Option 2: Start Services Individually**
 
@@ -114,13 +111,7 @@ cd /mnt/c/Users/ayoon/PycharmProjects/RecommendationMLModel/services/comment-ana
 python comment_analysis_service.py
 ```
 
-#### **4. Start Social Recommendations Service**
-```bash
-cd /mnt/c/Users/ayoon/PycharmProjects/RecommendationMLModel/services/social-recommendations
-python social_recommendations_service.py
-```
-
-#### **5. Start Core Recommendations Service**
+#### **4. Start Core Recommendations Service**
 ```bash
 cd /mnt/c/Users/ayoon/PycharmProjects/RecommendationMLModel/services/core-recommendations
 python core_recommendations_service.py
@@ -140,12 +131,20 @@ cp .env.microservices .env
 ```bash
 # Service Ports
 CORE_SERVICE_PORT=5000
-SOCIAL_SERVICE_PORT=8081
-COMMENT_SERVICE_PORT=8080
+COMMENT_SERVICE_PORT=8082
 
 # API Integration
 SPRING_API_URL=http://localhost:8080
 SERVICE_AUTH_TOKEN=service_token_placeholder_for_microservices
+
+# Social Context (in core, default OFF)
+SOCIAL_CONTEXT_ENABLED=false
+SOCIAL_BOOST_ENABLED=false
+SOCIAL_VECTOR_MAX_WEIGHT=0.35
+SOCIAL_MIN_FRIENDS=3
+SOCIAL_CANDIDATE_RATIO=0.2
+SOCIAL_BOOST_CAP=0.10
+SOCIAL_DIVERSITY_MAX_CONSECUTIVE=2
 
 # Redis Configuration
 REDIS_HOST=localhost
@@ -169,12 +168,12 @@ RL_STATE_DIMENSION=160  # Updated with comment features
 - **Redis Caching**: User/post vectors and metadata
 - **API Integration**: Fetches data from Spring API
 
-#### **Social Recommendations Service (Port 8081)**
-- **Social Features**: Following relationships, community trends
-- **Comment Analysis**: Integrates sentiment for social scoring
-- **Toxicity Filtering**: Filters content based on community feedback
+#### **Social Context Integration (in Core)**
+- **Social Features**: Fetches followed-user social context from the Spring API and blends it into recommendations
+- **Flagged**: `SOCIAL_CONTEXT_ENABLED` and `SOCIAL_BOOST_ENABLED` both default to `false`
+- **No Separate Service**: The former social microservice has been retired
 
-#### **Comment Analysis Service (Port 8080)**
+#### **Comment Analysis Service (Port 8082)**
 - **BERT Integration**: Multi-language sentiment analysis
 - **API Updates**: Updates Spring API with analysis results
 - **Caching**: 5-minute TTL for analysis results
@@ -186,11 +185,8 @@ RL_STATE_DIMENSION=160  # Updated with comment features
 # Core Recommendations
 curl http://localhost:5000/health
 
-# Social Recommendations  
-curl http://localhost:8081/health
-
 # Comment Analysis
-curl http://localhost:8080/health
+curl http://localhost:8082/health
 
 # Spring API (external)
 curl http://localhost:8080/actuator/health
@@ -201,7 +197,9 @@ curl http://localhost:8080/actuator/health
 # Get recommendations for user
 curl -X POST http://localhost:5000/recommendations \
   -H "Content-Type: application/json" \
-  -d '{"userId": "123", "limit": 10, "enableSocial": true}'
+  -d '{"userId": "123", "limit": 10}'
+
+# Social enhancement is controlled server-side by SOCIAL_CONTEXT_ENABLED / SOCIAL_BOOST_ENABLED
 
 # Process user interaction (RL learning)
 curl -X POST http://localhost:5000/interactions \
@@ -215,7 +213,7 @@ curl http://localhost:5000/stats
 ### **Test Comment Analysis Integration**
 ```bash
 # Analyze post sentiment
-curl http://localhost:8080/comments/posts/123/sentiment
+curl http://localhost:8082/comments/posts/123/sentiment
 
 # Run integration test
 cd /mnt/c/Users/ayoon/PycharmProjects/RecommendationMLModel
@@ -228,7 +226,6 @@ python scripts/test_comment_rl_integration.py
 ```bash
 # View logs for all services
 tail -f logs/core-recommendations.log
-tail -f logs/social-recommendations.log  
 tail -f logs/comment-analysis.log
 ```
 
@@ -245,8 +242,8 @@ redis-cli ping
 
 # Check port availability
 lsof -i :5000  # Core service
-lsof -i :8081  # Social service  
-lsof -i :8080  # Comment/Spring API
+lsof -i :8082  # Comment service
+lsof -i :8080  # Spring API
 
 # Check Python processes
 ps aux | grep python | grep service
@@ -264,7 +261,6 @@ cd /mnt/c/Users/ayoon/PycharmProjects/RecommendationMLModel/scripts
 ```bash
 # Find and kill specific service PIDs
 pkill -f "core_recommendations_service.py"
-pkill -f "social_recommendations_service.py"
 pkill -f "comment_analysis_service.py"
 ```
 
@@ -276,7 +272,6 @@ sequenceDiagram
     participant C as Client
     participant API as Spring API
     participant Core as Core Service
-    participant Social as Social Service
     participant Comment as Comment Service
     participant RL as RL Agent
     
@@ -285,11 +280,9 @@ sequenceDiagram
     Core->>RL: Build RL state with comment features
     RL->>API: Fetch comment analysis
     API-->>RL: Comment sentiment data
+    Core->>API: Fetch social context when enabled
+    API-->>Core: Followed-user vector and engagement candidates
     RL->>Core: Enhanced recommendations
-    Core->>Social: Social enhancement (if enabled)
-    Social->>Comment: Get sentiment data
-    Comment-->>Social: Sentiment analysis
-    Social-->>Core: Enhanced scores
     Core-->>API: Final recommendations
     API-->>C: Recommendation response
 ```
@@ -352,7 +345,7 @@ Your recommendation system with RL and comment analysis integration is now ready
 
 - ✅ **Complete Microservice Architecture**
 - ✅ **RL-Enhanced Recommendations** with comment analysis
-- ✅ **Social Integration** with community sentiment
+- ✅ **In-Core Social Context Integration** behind feature flags
 - ✅ **Real-time Learning** from user interactions
 - ✅ **Production-Ready** monitoring and deployment scripts
 

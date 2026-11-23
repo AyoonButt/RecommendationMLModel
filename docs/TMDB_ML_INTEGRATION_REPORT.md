@@ -44,17 +44,18 @@ This report documents the complete data flow from TMDB API through the ML recomm
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │                         ML MICROSERVICES (Python)                                 │
 │                                                                                   │
-│  ┌─────────────────┐   ┌─────────────────┐   ┌─────────────────┐                │
-│  │ Core Recommend. │   │ Social Signals  │   │ Comment Analysis│                │
-│  │   Port 5000     │   │   Port 8081     │   │   Port 8082     │                │
-│  │                 │   │                 │   │                 │                │
-│  │ • Two-Tower     │   │ • Following     │   │ • BERT Sentiment│                │
-│  │ • Metadata Enh. │   │ • Community     │   │ • Toxicity      │                │
-│  │ • RL Agent      │   │ • Sentiment     │   │ • Spam Filter   │                │
-│  └────────┬────────┘   └────────┬────────┘   └────────┬────────┘                │
-│           │                     │                      │                         │
-│           └─────────────────────┼──────────────────────┘                         │
-│                                 ▼                                                │
+│  ┌─────────────────┐   ┌─────────────────┐                                      │
+│  │ Core Recommend. │   │ Comment Analysis│                                      │
+│  │   Port 5000     │   │   Port 8082     │                                      │
+│  │                 │   │                 │                                      │
+│  │ • Two-Tower     │   │ • BERT Sentiment│                                      │
+│  │ • Metadata Enh. │   │ • Toxicity      │                                      │
+│  │ • RL Agent      │   │ • Spam Filter   │                                      │
+│  │ • Social Context│   │                 │                                      │
+│  └────────┬────────┘   └────────┬────────┘                                      │
+│           │                      │                                               │
+│           └──────────────────────┼───────────────────────────────────────────────┘
+│                                  ▼                                               │
 │                    ┌─────────────────────┐                                       │
 │                    │   Redis (Valkey)    │                                       │
 │                    │   Caching Layer     │                                       │
@@ -480,14 +481,13 @@ POST /recommendations
      Body: {"user_id": 123, "limit": 20, "content_type": "POSTS"}
      → Returns ranked recommendation list
 
-POST /social/recommendations
-     Body: {"user_id": 123, "base_recommendations": [...]}
-     → Returns socially-adjusted rankings
-
 POST /analyze/sentiment
      Body: {"post_id": 456, "comments": [...]}
      → Returns sentiment analysis results
 ```
+
+Social context is fetched by Core from Spring (not from a separate ML service) when enabled:
+`GET /api/internal/ml/users/{userId}/social-context?contentType=POSTS&limit=40&days=30`.
 
 ---
 

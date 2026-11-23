@@ -15,13 +15,11 @@ export SERVICE_AUTH_TOKEN="eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJzdWIiOiJtbC1z
 
 # Service ports
 export CORE_SERVICE_PORT=5000
-export SOCIAL_SERVICE_PORT=8081
 export COMMENT_SERVICE_PORT=8082
 # SPRING_API_URL loaded from .env
 
 echo "📋 Configuration:"
 echo "  Core Service: Port $CORE_SERVICE_PORT"
-echo "  Social Service: Port $SOCIAL_SERVICE_PORT" 
 echo "  Comment Service: Port $COMMENT_SERVICE_PORT"
 echo "  Spring API: $SPRING_API_URL"
 echo ""
@@ -62,12 +60,8 @@ start_service_simple() {
 echo "1️⃣ Starting Comment Analysis Service..."
 start_service_simple "comment-analysis" "../services/comment-analysis" $COMMENT_SERVICE_PORT
 
-# Start Social Recommendations Service  
-echo "2️⃣ Starting Social Recommendations Service..."
-start_service_simple "social-recommendations" "../services/social-recommendations" $SOCIAL_SERVICE_PORT
-
 # Start Core Recommendations Service
-echo "3️⃣ Starting Core Recommendations Service..."
+echo "2️⃣ Starting Core Recommendations Service..."
 start_service_simple "core-recommendations" "../services/core-recommendations" $CORE_SERVICE_PORT
 
 echo ""
@@ -75,12 +69,10 @@ echo "🎉 Services Starting Complete!"
 echo ""
 echo "🌐 Service URLs:"
 echo "  Core Recommendations:   http://localhost:$CORE_SERVICE_PORT"
-echo "  Social Recommendations: http://localhost:$SOCIAL_SERVICE_PORT"
 echo "  Comment Analysis:       http://localhost:$COMMENT_SERVICE_PORT"
 echo ""
 echo "🧪 Test Commands:"
 echo "  curl http://localhost:$CORE_SERVICE_PORT/health"
-echo "  curl http://localhost:$SOCIAL_SERVICE_PORT/health"
 echo "  curl http://localhost:$COMMENT_SERVICE_PORT/health"
 echo ""
 echo "🛑 To stop services: ./stop_services_manual.sh"
@@ -91,7 +83,7 @@ sleep 3
 
 # Test health endpoints
 echo "🔍 Testing service health..."
-for port in $CORE_SERVICE_PORT $SOCIAL_SERVICE_PORT $COMMENT_SERVICE_PORT; do
+for port in $CORE_SERVICE_PORT $COMMENT_SERVICE_PORT; do
     if curl -s -f "http://localhost:$port/health" >/dev/null 2>&1; then
         echo "✅ Service on port $port is healthy"
     else

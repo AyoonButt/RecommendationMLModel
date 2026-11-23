@@ -16,7 +16,6 @@ services:
       - DEBUG=false
       - LOCAL_DEV=false
       - SPRING_API_URL=http://host.docker.internal:8080
-      - SOCIAL_SERVICE_URL=http://social-recommendations:8081
       - COMMENT_SERVICE_URL=http://comment-analysis:8082
       - REDIS_HOST=redis
       - REDIS_PORT=6379
@@ -26,6 +25,8 @@ services:
       - EMBEDDING_DIM=32
       - POOL_ENABLED=true
       - POOL_TTL=86400
+      - SOCIAL_CONTEXT_ENABLED=false
+      - SOCIAL_BOOST_ENABLED=false
       - RL_ENABLED=true
       - RL_LEARNING_MODE=online
       - RL_AB_TEST_RATIO=0.5
@@ -47,42 +48,6 @@ services:
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-  # Social Recommendations Service (Port 8081)
-  social-recommendations:
-    build:
-      context: ../..
-      dockerfile: deployment/docker/Dockerfile.social-recommendations
-    container_name: social-recommendations-service
-    ports:
-      - "8081:8081"
-    env_file:
-      - ../../.env
-    environment:
-      - PORT=8081
-      - DEBUG=false
-      - SPRING_API_URL=http://host.docker.internal:8080
-      - COMMENT_ANALYSIS_SERVICE_URL=http://comment-analysis:8082
-      - CORE_RECOMMENDATIONS_SERVICE_URL=http://core-recommendations:5000
-      - FOLLOWING_WEIGHT=0.4
-      - COMMUNITY_WEIGHT=0.3
-      - SENTIMENT_WEIGHT=0.3
-      - MAX_FOLLOWING_USERS=50
-      - CACHE_TTL=1800
-      - SOCIAL_WEIGHT=0.25
-      - SERVICE_VERSION=1.0.0
-    volumes:
-      - ../../logs:/app/logs
-    depends_on:
-      - comment-analysis
-    networks:
-      - recommendation-network
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/health')"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -154,7 +119,6 @@ services:
       - ../../logs/nginx:/var/log/nginx
     depends_on:
       - core-recommendations
-      - social-recommendations
       - comment-analysis
     networks:
       - recommendation-network

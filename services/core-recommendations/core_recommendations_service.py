@@ -23,6 +23,11 @@ sys.path.append(os.path.join(os.path.dirname(__file__), '../../shared/components
 from VectorScorer import compute_scores
 from MockRedis import MockRedis
 from CandidatePoolCache import CandidatePoolCache
+from SocialContextProcessor import (
+    blend_user_vector,
+    select_social_candidates,
+    enforce_social_diversity,
+)
 
 # RL Integration: Import RL-enhanced version
 try:
@@ -197,11 +202,9 @@ class CoreRecommendationsService:
 
         # Service URLs
         self.api_base_url = os.environ.get('SPRING_API_URL', 'http://10.234.49.210:8080')
-        self.social_service_url = os.environ.get('SOCIAL_SERVICE_URL', 'http://127.0.0.1:8081')
         self.comment_service_url = os.environ.get('COMMENT_SERVICE_URL', 'http://10.234.49.210:8080')
         
         # Initialize service clients (will be updated with JWT tokens per request)
-        self.social_client = ServiceClient(self.social_service_url)
         self.comment_client = ServiceClient(self.comment_service_url)
 
         # Use SERVICE_AUTH_TOKEN from environment for authentication
@@ -274,6 +277,18 @@ class CoreRecommendationsService:
         pool_ttl = int(os.environ.get('POOL_TTL', 86400))
         self.pool_cache = CandidatePoolCache(self.redis_client, pool_ttl=pool_ttl)
         logger.info(f"Candidate pool cache initialized (enabled={self.pool_enabled}, ttl={pool_ttl}s, cap=200)")
+
+        # Social context (followed-user taste) integration — feature-flagged, default off
+        self.social_context_enabled = os.environ.get('SOCIAL_CONTEXT_ENABLED', 'false').lower() == 'true'
+        self.social_vector_max_weight = float(os.environ.get('SOCIAL_VECTOR_MAX_WEIGHT', '0.35'))
+        self.social_min_friends = int(os.environ.get('SOCIAL_MIN_FRIENDS', '3'))
+        self.social_candidate_ratio = float(os.environ.get('SOCIAL_CANDIDATE_RATIO', '0.2'))
+        self.social_context_timeout = float(os.environ.get('SOCIAL_CONTEXT_TIMEOUT_MS', '1500')) / 1000.0
+        self.social_diversity_max_consecutive = int(os.environ.get('SOCIAL_DIVERSITY_MAX_CONSECUTIVE', '2'))
+        logger.info(f"Social context integration: enabled={self.social_context_enabled}, "
+                    f"max_vector_weight={self.social_vector_max_weight}, "
+                    f"min_friends={self.social_min_friends}, "
+                    f"candidate_ratio={self.social_candidate_ratio}")
 
         # Initialize service token manager
         logger.info("=== SERVICE TOKEN MANAGER INITIALIZATION ===")
@@ -392,7 +407,6 @@ class CoreRecommendationsService:
         # Store the current JWT token for this request
         # If we have a token from the token manager, update all clients
         if hasattr(self, 'current_jwt_token') and self.current_jwt_token:
-            self.social_client.update_token(self.current_jwt_token)
             self.comment_client.update_token(self.current_jwt_token)
             # Also update the metadata enhancer with the JWT token
             if hasattr(self.metadata_enhancer, 'set_jwt_token'):
@@ -449,7 +463,6 @@ class CoreRecommendationsService:
         """Update JWT token for all service clients and metadata enhancer"""
         if jwt_token:
             self.current_jwt_token = jwt_token
-            self.social_client.update_token(jwt_token)
             self.comment_client.update_token(jwt_token)
             # Also update the metadata enhancer
             if hasattr(self.metadata_enhancer, 'set_jwt_token'):
@@ -459,7 +472,6 @@ class CoreRecommendationsService:
             fallback_token = get_token_or_fallback()
             if fallback_token:
                 self.current_jwt_token = fallback_token
-                self.social_client.update_token(fallback_token)
                 self.comment_client.update_token(fallback_token)
                 # Also update the metadata enhancer
                 if hasattr(self.metadata_enhancer, 'set_jwt_token'):
@@ -474,8 +486,6 @@ class CoreRecommendationsService:
                 - userId: User ID (required)
                 - contentType: Type of content ("posts" or "trailers")
                 - limit: Number of recommendations (default: 20)
-                - enableSocial: Whether to apply social enhancement (default: False)
-                - socialWeight: Weight for social signals (default: 0.25)
                 - includeExplanations: Whether to include explanations (default: True)
 
         Returns:
@@ -492,12 +502,10 @@ class CoreRecommendationsService:
 
             content_type = request_data.get("contentType", "posts")
             limit = request_data.get("limit", 20)
-            enable_social = request_data.get("enableSocial", False)
-            social_weight = request_data.get("socialWeight", 0.25)
             include_explanations = request_data.get("includeExplanations", True)
 
             logger.info(f"Processing recommendation request for user {user_id}, "
-                       f"content type: {content_type}, social: {enable_social}")
+                       f"content type: {content_type}")
 
             # Get base recommendations
             if content_type == "trailers":
@@ -511,17 +519,8 @@ class CoreRecommendationsService:
                     include_explanations=include_explanations
                 )
 
-            # Apply social enhancement if requested
-            if enable_social and "error" not in result:
-                enhanced_result = self._apply_social_enhancement(
-                    user_id, result, social_weight
-                )
-                if enhanced_result:
-                    result.update(enhanced_result)
-
             # Add metadata to response
             result["contentType"] = content_type
-            result["socialEnhancement"] = enable_social
             return result
 
         except Exception as e:
@@ -546,12 +545,30 @@ class CoreRecommendationsService:
             future_pool = _executor.submit(
                 self.pool_cache.pull_candidates, user_id, "posts"
             ) if self.pool_enabled else None
+            future_social = _executor.submit(
+                self._fetch_social_context, user_id, "POSTS"
+            ) if self.social_context_enabled else None
 
             user_vector = future_user_vec.result()
             if user_vector is None:
                 logger.error(f"Failed to retrieve user vector for user {user_id} - aborting request")
                 return _error_response(f"Could not retrieve vector for user {user_id}")
             logger.info(f"User vector retrieved successfully. Shape: {user_vector.shape}")
+
+            social_context = None
+            if future_social is not None:
+                try:
+                    social_context = future_social.result()
+                except Exception as social_err:
+                    logger.warning(f"Social context fetch failed (non-fatal): {social_err}")
+            user_vector, social_meta = blend_user_vector(
+                user_vector, social_context,
+                max_weight=self.social_vector_max_weight,
+                min_friends=self.social_min_friends
+            )
+            if social_meta["applied"]:
+                logger.info(f"Social vector blend applied for user {user_id}: "
+                            f"weight={social_meta['blendWeight']}, friends={social_meta['friendCount']}")
 
             # Get cursors — Redis-persisted state survives restarts; fall back to in-memory
             persisted = self.pool_cache.load_cursor(user_id, "posts")
@@ -590,6 +607,10 @@ class CoreRecommendationsService:
                 candidate_data["vectors"] = merged
                 logger.info(f"Merged {len(pool_vectors)} pool + {len(fresh_vectors)} fresh = {len(merged)} total candidates")
 
+            social_post_ids = self._inject_social_candidates(
+                user_id, candidate_data, social_context, "posts", fetch_limit
+            )
+
             candidate_count = len(candidate_data.get("vectors", {}))
             if not candidate_data["vectors"]:
                 logger.warning(f"=== NO CANDIDATES FOUND for user {user_id} ===")
@@ -612,7 +633,8 @@ class CoreRecommendationsService:
                 user_id=user_id,
                 user_vector=user_vector,
                 candidate_data=candidate_data,
-                content_type="posts"
+                content_type="posts",
+                social_post_ids=social_post_ids
             )
 
             # Take top results
@@ -626,6 +648,13 @@ class CoreRecommendationsService:
             if self.pool_enabled and final_post_ids:
                 _executor.submit(self.pool_cache.mark_shown, user_id, "posts", final_post_ids)
 
+            social_candidate_map = {}
+            if social_post_ids and social_context:
+                social_candidate_map = {
+                    int(c["postId"]): c for c in social_context.get("candidates", [])
+                    if c.get("postId") is not None and int(c["postId"]) in social_post_ids
+                }
+
             # Generate explanations
             explanations = []
             if include_explanations:
@@ -636,7 +665,8 @@ class CoreRecommendationsService:
                     base_scores=scoring_result["base_scores"],
                     enhanced_scores=scoring_result["enhanced_scores"],
                     rl_actions=scoring_result.get("rl_actions", []),
-                    content_type="posts"
+                    content_type="posts",
+                    social_candidate_map=social_candidate_map
                 )
                 logger.info(f"Generated {len(explanations)} explanations")
             else:
@@ -652,7 +682,14 @@ class CoreRecommendationsService:
                 "hasMore": candidate_data["hasMore"],
                 "nextCursor": candidate_data["nextCursor"],
                 "nextHighQualityCursor": candidate_data["nextHighQualityCursor"],
-                "distribution": candidate_data["distribution"]
+                "distribution": candidate_data["distribution"],
+                "socialContext": {
+                    "enabled": self.social_context_enabled,
+                    "vectorBlendApplied": social_meta["applied"],
+                    "vectorBlendWeight": social_meta["blendWeight"],
+                    "friendCount": social_meta["friendCount"],
+                    "socialCandidateCount": len(social_post_ids)
+                }
             }
 
             logger.info(f"=== POST RECOMMENDATIONS COMPLETE for user {user_id} ===")
@@ -683,12 +720,30 @@ class CoreRecommendationsService:
             future_pool = _executor.submit(
                 self.pool_cache.pull_candidates, user_id, "trailers"
             ) if self.pool_enabled else None
+            future_social = _executor.submit(
+                self._fetch_social_context, user_id, "TRAILERS"
+            ) if self.social_context_enabled else None
 
             user_vector = future_user_vec.result()
             if user_vector is None:
                 logger.error(f"Failed to retrieve user vector for user {user_id} - aborting request")
                 return _error_response(f"Could not retrieve vector for user {user_id}")
             logger.info(f"User vector retrieved successfully. Shape: {user_vector.shape}")
+
+            social_context = None
+            if future_social is not None:
+                try:
+                    social_context = future_social.result()
+                except Exception as social_err:
+                    logger.warning(f"Social context fetch failed (non-fatal): {social_err}")
+            user_vector, social_meta = blend_user_vector(
+                user_vector, social_context,
+                max_weight=self.social_vector_max_weight,
+                min_friends=self.social_min_friends
+            )
+            if social_meta["applied"]:
+                logger.info(f"Social vector blend applied for user {user_id}: "
+                            f"weight={social_meta['blendWeight']}, friends={social_meta['friendCount']}")
 
             # Get cursors — Redis-persisted state survives restarts; fall back to in-memory
             persisted = self.pool_cache.load_cursor(user_id, "trailers")
@@ -726,6 +781,10 @@ class CoreRecommendationsService:
                 candidate_data["vectors"] = merged
                 logger.info(f"Merged {len(pool_vectors)} pool + {len(fresh_vectors)} fresh = {len(merged)} total trailer candidates")
 
+            social_post_ids = self._inject_social_candidates(
+                user_id, candidate_data, social_context, "trailers", fetch_limit
+            )
+
             candidate_count = len(candidate_data.get("vectors", {}))
             if not candidate_data["vectors"]:
                 logger.warning(f"=== NO TRAILER CANDIDATES FOUND for user {user_id} ===")
@@ -748,7 +807,8 @@ class CoreRecommendationsService:
                 user_id=user_id,
                 user_vector=user_vector,
                 candidate_data=candidate_data,
-                content_type="trailers"
+                content_type="trailers",
+                social_post_ids=social_post_ids
             )
 
             # Take top results
@@ -762,6 +822,13 @@ class CoreRecommendationsService:
             if self.pool_enabled and final_post_ids:
                 _executor.submit(self.pool_cache.mark_shown, user_id, "trailers", final_post_ids)
 
+            social_candidate_map = {}
+            if social_post_ids and social_context:
+                social_candidate_map = {
+                    int(c["postId"]): c for c in social_context.get("candidates", [])
+                    if c.get("postId") is not None and int(c["postId"]) in social_post_ids
+                }
+
             # Generate explanations
             explanations = []
             if include_explanations:
@@ -772,7 +839,8 @@ class CoreRecommendationsService:
                     base_scores=scoring_result["base_scores"],
                     enhanced_scores=scoring_result["enhanced_scores"],
                     rl_actions=scoring_result.get("rl_actions", []),
-                    content_type="trailers"
+                    content_type="trailers",
+                    social_candidate_map=social_candidate_map
                 )
                 logger.info(f"Generated {len(explanations)} explanations")
             else:
@@ -788,7 +856,14 @@ class CoreRecommendationsService:
                 "hasMore": candidate_data["hasMore"],
                 "nextCursor": candidate_data["nextCursor"],
                 "nextHighQualityCursor": candidate_data["nextHighQualityCursor"],
-                "distribution": candidate_data["distribution"]
+                "distribution": candidate_data["distribution"],
+                "socialContext": {
+                    "enabled": self.social_context_enabled,
+                    "vectorBlendApplied": social_meta["applied"],
+                    "vectorBlendWeight": social_meta["blendWeight"],
+                    "friendCount": social_meta["friendCount"],
+                    "socialCandidateCount": len(social_post_ids)
+                }
             }
 
             logger.info(f"=== TRAILER RECOMMENDATIONS COMPLETE for user {user_id} ===")
@@ -1048,6 +1123,80 @@ class CoreRecommendationsService:
 
         return candidate_data
 
+    def _fetch_social_context(self, user_id: str, content_type: str) -> Optional[Dict[str, Any]]:
+        """Fetch batched followed-user social context from the Spring API.
+
+        Non-fatal: any failure returns None and the request proceeds with the
+        personal vector and standard candidates only.
+        """
+        if not self.social_context_enabled:
+            return None
+        try:
+            url = f"{self.api_base_url}/api/internal/ml/users/{user_id}/social-context"
+            params = {
+                "contentType": content_type.upper(),
+                "limit": 40,
+                "days": 30
+            }
+            headers = {}
+            auth_token = self.current_jwt_token or os.environ.get('SERVICE_AUTH_TOKEN', '')
+            if auth_token:
+                headers['Authorization'] = f'Bearer {auth_token}'
+                headers['X-Service-Role'] = 'SERVICE'
+
+            response = requests.get(url, params=params, headers=headers,
+                                    timeout=(5, self.social_context_timeout))
+            if response.status_code == 200:
+                data = response.json()
+                if data.get("success"):
+                    logger.info(f"Social context fetched for user {user_id}: "
+                                f"friends={data.get('friendCount', 0)}, "
+                                f"candidates={len(data.get('candidates', []))}")
+                    return data
+                logger.warning(f"Social context response unsuccessful for user {user_id}")
+            else:
+                logger.warning(f"Social context fetch failed for user {user_id}: "
+                               f"status={response.status_code}")
+        except Exception as e:
+            logger.warning(f"Social context fetch error for user {user_id} (non-fatal): {e}")
+        return None
+
+    def _inject_social_candidates(self, user_id: str, candidate_data: Dict[str, Any],
+                                  social_context: Optional[Dict[str, Any]],
+                                  pool_content_type: str, fetch_limit: int) -> set:
+        """Merge friend-engaged posts into the candidate pool before scoring.
+
+        Injected IDs are shown-filtered here because _fetch_fresh_candidates
+        already ran its filter on the API candidates. Returns injected IDs.
+        """
+        if not social_context:
+            return set()
+
+        existing_vectors = candidate_data.get("vectors", {})
+        expected_dim = 64
+        if existing_vectors:
+            expected_dim = next(iter(existing_vectors.values())).shape[0]
+
+        max_additions = max(1, int(fetch_limit * self.social_candidate_ratio))
+        shown_filter = None
+        if self.pool_enabled:
+            shown_filter = lambda vecs: self.pool_cache.filter_shown(user_id, pool_content_type, vecs)
+
+        additions, meta_entries = select_social_candidates(
+            social_context, existing_vectors, shown_filter, max_additions, expected_dim
+        )
+        if not additions:
+            return set()
+
+        existing_vectors.update(additions)
+        candidate_data["vectors"] = existing_vectors
+        candidates = list(candidate_data.get("candidates") or [])
+        candidates.extend(meta_entries)
+        candidate_data["candidates"] = candidates
+        logger.info(f"Injected {len(additions)} social candidates for user {user_id} "
+                    f"[{pool_content_type}] (cap={max_additions})")
+        return set(additions.keys())
+
     def _get_user_vector(self, user_id: str) -> Optional[np.ndarray]:
         """Get user vector from Redis or API"""
         logger.debug(f"Fetching user vector for user {user_id}")
@@ -1136,7 +1285,8 @@ class CoreRecommendationsService:
         return default_vector
 
     def _score_candidates(self, user_id: str, user_vector: np.ndarray,
-                          candidate_data: Dict[str, Any], content_type: str) -> Dict[str, Any]:
+                          candidate_data: Dict[str, Any], content_type: str,
+                          social_post_ids: Optional[set] = None) -> Dict[str, Any]:
         """
         Score candidate posts using the vector similarity scoring with metadata enhancement.
 
@@ -1248,6 +1398,13 @@ class CoreRecommendationsService:
                 post_ids, enhanced_scores
             )
 
+            if social_post_ids and len(reranked_ids) > 0:
+                score_by_id = dict(zip(reranked_ids, reranked_scores.tolist()))
+                reranked_ids = enforce_social_diversity(
+                    reranked_ids, social_post_ids, self.social_diversity_max_consecutive
+                )
+                reranked_scores = np.array([score_by_id[pid] for pid in reranked_ids], dtype=np.float32)
+
             if len(reranked_ids) > 0:
                 result["diversity_applied"] = True
                 # Use reranked results
@@ -1257,6 +1414,13 @@ class CoreRecommendationsService:
                 # Fallback to score-sorted order
                 scored_posts = list(zip(post_ids, enhanced_scores))
                 scored_posts.sort(key=lambda x: x[1], reverse=True)
+                if social_post_ids:
+                    score_by_id = dict(scored_posts)
+                    capped_ids = enforce_social_diversity(
+                        [pid for pid, _ in scored_posts], social_post_ids,
+                        self.social_diversity_max_consecutive
+                    )
+                    scored_posts = [(pid, score_by_id[pid]) for pid in capped_ids]
                 result["scored_posts"] = scored_posts
                 logger.info(f"Diversity reranking not applied - using score-sorted order for {len(scored_posts)} candidates")
 
@@ -1290,7 +1454,8 @@ class CoreRecommendationsService:
 
     def _generate_explanations(self, user_id: str, post_ids: List[int],
                                base_scores: Dict[int, float], enhanced_scores: Dict[int, float],
-                               rl_actions: List[Dict] = None, content_type: str = "posts") -> List[Dict[str, Any]]:
+                               rl_actions: List[Dict] = None, content_type: str = "posts",
+                               social_candidate_map: Dict[int, Dict] = None) -> List[Dict[str, Any]]:
         """
         Generate explanations for why each post was recommended.
 
@@ -1352,7 +1517,23 @@ class CoreRecommendationsService:
             )
 
             # Format for API response
-            return self.explainer.format_response(explanation_objects, compact=False)
+            formatted = self.explainer.format_response(explanation_objects, compact=False)
+            if social_candidate_map:
+                for exp in formatted:
+                    candidate = social_candidate_map.get(exp.get("postId"))
+                    if candidate:
+                        exp.setdefault("factors", []).append({
+                            "factor": "social",
+                            "weight": 0.1,
+                            "description": "Liked by people you follow",
+                            "details": {
+                                "friendLikeCount": candidate.get("friendLikeCount", 0),
+                                "friendSaveCount": candidate.get("friendSaveCount", 0),
+                                "sourceUserIds": candidate.get("sourceUserIds", [])
+                            }
+                        })
+                        exp["socialContext"] = True
+            return formatted
 
         except Exception as e:
             logger.warning(f"Error generating explanations: {e}")
@@ -1365,64 +1546,6 @@ class CoreRecommendationsService:
                 }
                 for pid in post_ids
             ]
-
-    def _apply_social_enhancement(self, user_id: str, base_result: Dict[str, Any],
-                                social_weight: float) -> Optional[Dict[str, Any]]:
-        """Apply social enhancement to base recommendations via social service"""
-        try:
-            if "error" in base_result or not base_result.get("postIds"):
-                return None
-
-            # Prepare request for social service
-            social_request = {
-                "userId": user_id,
-                "postIds": base_result["postIds"],
-                "baseScores": base_result["scores"],
-                "socialWeight": social_weight
-            }
-
-            # Call social service for enhancement
-            enhanced_data = self.social_client.post("/social/enhance", social_request)
-            
-            if enhanced_data and "error" not in enhanced_data:
-                logger.info(f"Applied social enhancement for user {user_id}")
-                return {
-                    "scores": enhanced_data.get("enhancedScores", base_result["scores"]),
-                    "socialMetadata": enhanced_data.get("socialMetadata", {}),
-                    "socialEnhancementApplied": True
-                }
-            else:
-                logger.warning(f"Social enhancement failed for user {user_id}")
-                
-        except Exception as e:
-            logger.error(f"Error applying social enhancement: {e}")
-
-        return {"socialEnhancementApplied": False}
-
-    def get_social_recommendations(self, request_data: Dict[str, Any], jwt_token: str = None) -> Dict[str, Any]:
-        """Get purely social recommendations via social service"""
-        try:
-            # Update JWT token for this request
-            self._update_jwt_token(jwt_token)
-            
-            user_id = request_data.get("userId")
-            if not user_id:
-                return _error_response("userId is required")
-
-            logger.info(f"Getting social recommendations for user {user_id}")
-
-            # Forward request to social service
-            social_data = self.social_client.post("/social/recommendations", request_data)
-            
-            if social_data and "error" not in social_data:
-                social_data["source"] = "social_service"
-                return social_data
-            else:
-                return _error_response("Social recommendations service unavailable")
-
-        except Exception as e:
-            logger.error(f"Error getting social recommendations: {e}", exc_info=True)
-            return _error_response(f"Error getting social recommendations: {str(e)}")
 
     def process_user_interaction(self, request_data: Dict[str, Any], jwt_token: str = None) -> Dict[str, Any]:
         """
@@ -1496,7 +1619,6 @@ class CoreRecommendationsService:
                     "redisConnected": self.redis_client.ping()
                 },
                 "serviceConnections": {
-                    "socialService": self.social_service_url,
                     "commentService": self.comment_service_url,
                     "apiBaseUrl": self.api_base_url
                 },
@@ -1519,6 +1641,16 @@ class CoreRecommendationsService:
                     }
                     for uid in cursor_user_sample
                 }
+            }
+
+            base_stats["socialContext"] = {
+                "enabled": self.social_context_enabled,
+                "maxVectorWeight": self.social_vector_max_weight,
+                "minFriends": self.social_min_friends,
+                "candidateRatio": self.social_candidate_ratio,
+                "diversityMaxConsecutive": self.social_diversity_max_consecutive,
+                "boostEnabled": getattr(self.metadata_enhancer, 'social_boost_enabled', False),
+                "boostCap": getattr(self.metadata_enhancer, 'social_boost_cap', 0.10)
             }
 
             # Check RL status
@@ -1655,25 +1787,6 @@ def get_trailer_recommendations():
         logger.error(f"Error in trailer recommendations endpoint: {e}", exc_info=True)
         return jsonify({"error": str(e), "postIds": [], "totalCount": 0}), 500
 
-@app.route('/recommendations/social', methods=['POST'])
-def get_social_recommendations():
-    """API endpoint for getting social recommendations (proxied to social service)"""
-    try:
-        request_data = request.json
-        if not request_data:
-            return jsonify({"error": "No request data provided"}), 400
-
-        # Extract JWT token from request headers
-        jwt_token = None
-        if extract_jwt_token:
-            jwt_token = extract_jwt_token()
-        
-        response = core_service.get_social_recommendations(request_data, jwt_token=jwt_token)
-        return jsonify(response)
-    except Exception as e:
-        logger.error(f"Error in social recommendations endpoint: {e}", exc_info=True)
-        return jsonify({"error": str(e), "postIds": [], "totalCount": 0}), 500
-
 @app.route('/interactions', methods=['POST'])
 def process_interaction():
     """API endpoint for processing user interactions (RL learning)"""
@@ -1788,7 +1901,6 @@ def root():
             "recommendations": "/recommendations",
             "post_recommendations": "/recommendations/posts",
             "trailer_recommendations": "/recommendations/trailers",
-            "social_recommendations": "/recommendations/social",
             "interactions": "/interactions (RL feedback)",
             "stats": "/stats"
         },
@@ -1796,7 +1908,7 @@ def root():
             "vector_cosine_scoring": "User-Post embedding similarity scoring",
             "metadata_enhancement": "Language, genre, cast/crew, recency boosting",
             "rl_enhancement": "Adaptive boost factors based on user interactions" if rl_status["active"] else "Disabled",
-            "social_enhancement": "Optional social signal boosting via social service"
+            "social_context": "Followed-user taste vector and candidate injection (feature-flagged)"
         }
     })
 
