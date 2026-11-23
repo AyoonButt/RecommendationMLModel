@@ -960,14 +960,23 @@ class CoreRecommendationsService:
                 candidate_result = response_data.get("candidateResult", {})
                 logger.info(f"Candidate result keys: {list(candidate_result.keys())}")
 
+                candidates = candidate_result.get("candidates", [])
+                # Backward/forward compatible defaults for vector-only retrieval
+                for c in candidates:
+                    if isinstance(c, dict):
+                        c.setdefault("candidateType", "CURSOR_BASED")
+                        c.setdefault("metadata", {})
+                        if isinstance(c["metadata"], dict):
+                            c["metadata"].setdefault("sourceDetails", {})
+
                 result = {
                     "vectors": converted_vectors,
                     "nextCursor": candidate_result.get("nextCursor"),
                     "nextHighQualityCursor": candidate_result.get("nextHighQualityCursor"),
                     "hasMore": candidate_result.get("hasMore", False),
                     "hasMoreHighQuality": candidate_result.get("hasMoreHighQuality", False),
-                    "distribution": candidate_result.get("distribution", {}),
-                    "candidates": candidate_result.get("candidates", [])
+                    "distribution": candidate_result.get("distribution", {}) or {},
+                    "candidates": candidates
                 }
 
                 # Update cursor tracker (memory + Redis so it survives restarts)
