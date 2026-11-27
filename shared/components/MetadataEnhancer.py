@@ -31,6 +31,166 @@ from DiversityEnforcer import DiversityEnforcer, create_diversity_enforcer
 def _get_post_genre_names(post_meta: Dict) -> set:
     """Get genre names from post metadata (replaces text classification)."""
     return set(post_meta.get('genres', []))
+
+
+# Request-supplied onboarding preferences override cached/derived metadata so a
+# newly posted answer affects the very next recommendation request.
+ONLY_SELECTED = "ONLY_SELECTED"
+PREFER_SELECTED = "PREFER_SELECTED"
+
+_RATING_AGE = {
+    "G": 0, "TV-Y": 0, "TV-Y7": 7, "PG": 7, "TV-G": 0, "TV-Y7-FV": 7,
+    "PG-13": 13, "TV-PG": 7, "T": 13, "R15+": 15, "R": 17, "TV-14": 13,
+    "R18+": 18, "NC-17": 18, "TV-MA": 18,
+}
+
+
+def _first_value(post_meta: Dict, *keys: str) -> Any:
+    for key in keys:
+        if key in post_meta:
+            return post_meta[key]
+    return None
+
+
+def _as_int_list(value: Any) -> List[int]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = value.split(',')
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    result = []
+    for item in value:
+        try:
+            result.append(int(str(item).strip()))
+        except (TypeError, ValueError):
+            # Genre names are expected in `genres`; ignore non-numeric values here.
+            continue
+    return result
+
+
+def _post_genre_ids(post_meta: Dict) -> List[int]:
+    return _as_int_list(_first_value(post_meta, 'genreIds', 'genre_ids', 'genres'))
+
+
+def _post_language(post_meta: Dict) -> str:
+    categorical = post_meta.get('categoricalFeatures') or {}
+    raw = _first_value(
+        post_meta, 'originalLanguage', 'original_language',
+        'language', 'languageCode', 'language_code'
+    ) or categorical.get('language')
+    return str(raw).strip().lower().split('-', 1)[0] if raw else ""
+
+
+def _post_tmdb_id(post_meta: Dict) -> Optional[int]:
+    raw = _first_value(post_meta, 'tmdbId', 'tmdb_id')
+    try:
+        return int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _post_rating_age(post_meta: Dict) -> Optional[int]:
+    raw = _first_value(post_meta, 'contentRatingAge', 'content_rating_age')
+    if raw is not None:
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    rating = _first_value(post_meta, 'contentRating', 'content_rating')
+    if isinstance(rating, str):
+        return _RATING_AGE.get(rating.strip().upper())
+    return None
+
+
+def _post_provider_ids(post_meta: Dict) -> List[int]:
+    return _as_int_list(_first_value(
+        post_meta, 'providerIds', 'provider_ids',
+        'availableProviders', 'available_providers'
+    ))
+
+
+def _with_request_preferences(user_meta: Optional[Dict], preferences: Optional[Dict]) -> Optional[Dict]:
+    """Overlay request preferences onto cached user metadata without mutating it."""
+    if not preferences:
+        return user_meta
+
+    result = dict(user_meta or {})
+    preference = preferences.get('contentLanguagePreference', 'ANY')
+    selected_language = preferences.get('language', '')
+    if preference == ONLY_SELECTED and selected_language:
+        # EligibilityFilter treats non-empty languageWeights as a hard filter.
+        result['languageWeights'] = {'weights': {selected_language: 1.0}}
+    else:
+        # ANY and PREFER_SELECTED must never hard-filter by language.
+        result.pop('languageWeights', None)
+
+    subscriptions = preferences.get('subscriptions') or []
+    if subscriptions:
+        result['subscribedProviders'] = subscriptions
+    else:
+        result.pop('subscribedProviders', None)
+
+    for key in ('oldestDate', 'recentDate', 'minMovie', 'maxMovie', 'minTV', 'maxTV'):
+        value = preferences.get(key)
+        if value in (None, ""):
+            result.pop(key, None)
+        else:
+            result[key] = value
+    return result
+
+
+def _preference_hard_reject(post_meta: Dict, preferences: Optional[Dict]) -> bool:
+    """Hard rules from the posted preference contract; unknown metadata is not a rejection."""
+    if not preferences:
+        return False
+
+    if post_meta.get('tmdbId') in preferences.get('excludedTmdbIds', []) or \
+            _post_tmdb_id(post_meta) in preferences.get('excludedTmdbIds', []):
+        return True
+
+    avoid = set(preferences.get('avoidGenreIds') or [])
+    if avoid and set(_post_genre_ids(post_meta)) & avoid:
+        return True
+
+    if preferences.get('onlySelectedLanguage'):
+        selected = preferences.get('language', '')
+        post_language = _post_language(post_meta)
+        # An explicit "only this original language" choice cannot be satisfied
+        # when the original language is unknown; subtitles/dubs do not count.
+        return not selected or post_language != selected
+
+    content_age = _post_rating_age(post_meta)
+    max_age = preferences.get('contentRatingAge', 99)
+    if content_age is not None and max_age < 99 and content_age > max_age:
+        return True
+
+    subscriptions = set(preferences.get('subscriptions') or [])
+    providers = _post_provider_ids(post_meta)
+    if subscriptions and providers and not (subscriptions & set(providers)):
+        return True
+
+    return False
+
+
+def _preference_soft_multiplier(post_meta: Dict, preferences: Optional[Dict]) -> float:
+    """Soft ranking signals only: preferred genres, vibe rejects, PREFER_SELECTED."""
+    if not preferences:
+        return 1.0
+
+    genres = set(_post_genre_ids(post_meta))
+    preferred = set(preferences.get('genreIds') or [])
+    soft_avoid = set(preferences.get('softAvoidGenreIds') or [])
+    score = 0.0
+    if preferred:
+        score += min(len(genres & preferred), 3) * 0.05
+    if soft_avoid:
+        score -= min(len(genres & soft_avoid), 3) * 0.08
+    if preferences.get('preferSelectedLanguage') and \
+            _post_language(post_meta) == preferences.get('language', ''):
+        score += 0.10
+    return max(0.25, 1.0 + score)
+
 from AvoidedSignalTracker import AvoidedSignalTracker
 
 
@@ -163,6 +323,39 @@ class MetadataEnhancer:
                    f"per_count={self.avoided_signal_penalty_per_count}, "
                    f"min_factor={self.avoided_signal_min_penalty_factor}")
 
+    def process_not_interested_feedback(self, user_id: str, post_id: int, increment: bool) -> None:
+        """
+        Record (on dismissal) or retract (on undo) avoidance signals for a user.
+
+        This lives on the base enhancer so the ranking penalty is applied even
+        when RL is unavailable. RL-enhanced subclasses reuse it from their
+        process_user_interaction() override. `_get_cached_metadata` fetches from
+        the API on a cache miss, so a fresh dismissal is recorded even when the
+        post was never recommended before.
+        """
+        action = 'record' if increment else 'remove'
+        try:
+            post_metadata = self._get_cached_metadata(f"post:{post_id}")
+            if not post_metadata:
+                logger.warning(f"Cannot {action} avoided signals: no metadata for post {post_id}")
+                return
+
+            classified_genres = _get_post_genre_names(post_metadata)
+            if classified_genres:
+                getattr(self.avoided_signal_tracker, action)(
+                    user_id, 'genre', list(classified_genres)
+                )
+                logger.debug(f"{action}ed not_interested genres for user {user_id}, "
+                             f"post {post_id}: {classified_genres}")
+
+            person_ids = extract_person_ids(post_metadata)
+            if person_ids:
+                getattr(self.avoided_signal_tracker, action)(user_id, 'person', person_ids)
+                logger.debug(f"{action}ed not_interested cast/crew for user {user_id}, "
+                             f"post {post_id}: {person_ids}")
+        except Exception as e:
+            logger.warning(f"Error updating avoided signals for user {user_id}, post {post_id}: {e}")
+
     def set_jwt_token(self, token: str):
         """Update the JWT token used for API authentication."""
         self._jwt_token = token
@@ -178,7 +371,8 @@ class MetadataEnhancer:
         return headers
 
     def enhance_scores(self, user_id: str, post_ids: List[int], base_scores: np.ndarray,
-                       candidates: List[Dict] = None, content_type: str = "posts") -> np.ndarray:
+                       candidates: List[Dict] = None, content_type: str = "posts",
+                       preferences: Optional[Dict] = None) -> np.ndarray:
         """
         TMDB ToS Compliant score enhancement.
 
@@ -220,6 +414,7 @@ class MetadataEnhancer:
             if future_velocity is not None:
                 future_velocity.result()
             user_metadata = future_user_meta.result()
+            effective_user_metadata = _with_request_preferences(user_metadata, preferences)
 
             # Fetched fresh every call (not through the hourly user-metadata cache) so a
             # not_interested interaction affects the very next recommendation, not the
@@ -241,22 +436,27 @@ class MetadataEnhancer:
             for i, post_id in enumerate(post_ids):
                 post_metadata = self._get_cached_metadata(f"post:{post_id}")
 
+                # Step 0: Explicit onboarding hard rules from the request contract.
+                if post_metadata and _preference_hard_reject(post_metadata, preferences):
+                    enhanced_scores[i] = -1.0
+                    continue
+
                 # Step 1: Eligibility filter (boolean - TMDB data)
-                if post_metadata and user_metadata:
-                    if not self.eligibility_filter.check_eligibility(post_metadata, user_metadata):
+                if post_metadata and effective_user_metadata:
+                    if not self.eligibility_filter.check_eligibility(post_metadata, effective_user_metadata):
                         enhanced_scores[i] = -1.0  # Hard filter — rank below all non-filtered
                         continue
 
                     # Step 2: Behavioral genre soft filter (penalize but don't reject)
                     genre_penalty = self.eligibility_filter.calculate_soft_filters(
-                        post_metadata, user_metadata
+                        post_metadata, effective_user_metadata
                     )
                     enhanced_scores[i] *= genre_penalty
 
                     # Step 2a: Declared-preference genre boost — the positive counterpart
                     # to Step 2 above, which only ever penalizes, never rewards.
                     preference_boost = self.eligibility_filter.calculate_preferred_genre_boost(
-                        post_metadata, user_metadata
+                        post_metadata, effective_user_metadata
                     )
                     enhanced_scores[i] *= preference_boost
 
@@ -280,9 +480,9 @@ class MetadataEnhancer:
 
                 # Step 3a: Soft date/runtime range penalty (derived from swipes,
                 # applied as a graduated penalty, NOT a hard filter)
-                if post_metadata and user_metadata:
+                if post_metadata and effective_user_metadata:
                     enhanced_scores[i] *= self._calculate_range_penalty(
-                        post_metadata, user_metadata
+                        post_metadata, effective_user_metadata
                     )
 
                 # Step 3b: Resurfaced-favorite discount (liked/saved a long time ago,
@@ -294,6 +494,11 @@ class MetadataEnhancer:
                     )
                     if is_resurfaced:
                         enhanced_scores[i] *= self.resurfaced_favorite_discount
+
+                # Step 3c: Request-supplied soft signals (genres, vibe rejects,
+                # PREFER_SELECTED language). Never a hard filter.
+                if post_metadata and preferences:
+                    enhanced_scores[i] *= _preference_soft_multiplier(post_metadata, preferences)
 
             # Cap heuristic influence: blend 60% cosine / 40% heuristics so
             # multiplicative boosts cannot overwhelm the base similarity signal.
@@ -363,11 +568,25 @@ class MetadataEnhancer:
                     boost_factor += min(0.05, save_ratio * 0.3)
 
             # Apply engagement velocity boost for trending content
+            velocity_data = None
             if self.velocity_boost_enabled and post_id is not None:
                 velocity_data = self._get_cached_metadata(f"velocity:{post_id}")
                 if velocity_data:
                     velocity_boost = self._calculate_velocity_boost(velocity_data)
                     boost_factor *= velocity_boost
+
+            # Only log when something actually moved the score - avoids flooding logs on the
+            # common no-boost case, and makes it directly visible which posts are getting
+            # boosted off how much real data (post-fix: view_count/hour-window floors below
+            # MIN_ENGAGEMENTS should mean this only fires on genuinely well-sampled posts).
+            if boost_factor != 1.0:
+                logger.debug(
+                    f"Behavioral boost for post {post_id}: view_count={view_count} "
+                    f"like_count={post_metadata.get('likeCount', 0)} "
+                    f"save_count={post_metadata.get('saveCount', 0)} "
+                    f"velocity={velocity_data} boost_factor={boost_factor:.4f} "
+                    f"score {score:.4f} -> {score * boost_factor:.4f}"
+                )
 
             return score * boost_factor
 

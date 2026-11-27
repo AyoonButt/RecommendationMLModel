@@ -43,6 +43,65 @@ class MockRedis:
             self.expiry[key] = time.time() + ttl
         return True
 
+    def expire(self, key, ttl):
+        """Set an expiration time (seconds) on an existing key."""
+        with self._lock:
+            if key in self.data:
+                self.expiry[key] = time.time() + ttl
+                return True
+        return False
+
+    def hincrby(self, key, field, amount=1):
+        """Atomically increment a hash field, creating the hash if needed."""
+        with self._lock:
+            self._check_expiry(key)
+            hash_value = self.data.get(key)
+            if not isinstance(hash_value, dict):
+                hash_value = {}
+                self.data[key] = hash_value
+            new_value = int(hash_value.get(field, 0)) + int(amount)
+            hash_value[field] = new_value
+            return new_value
+
+    def hset(self, key, field, value):
+        """Set a single hash field."""
+        with self._lock:
+            self._check_expiry(key)
+            hash_value = self.data.get(key)
+            if not isinstance(hash_value, dict):
+                hash_value = {}
+                self.data[key] = hash_value
+            is_new = field not in hash_value
+            hash_value[field] = value
+            return 1 if is_new else 0
+
+    def hgetall(self, key):
+        """Return the whole hash as a field -> value dict."""
+        with self._lock:
+            self._check_expiry(key)
+            value = self.data.get(key)
+            return dict(value) if isinstance(value, dict) else {}
+
+    def hdel(self, key, *fields):
+        """Delete one or more hash fields, returning the number removed."""
+        count = 0
+        with self._lock:
+            self._check_expiry(key)
+            hash_value = self.data.get(key)
+            if isinstance(hash_value, dict):
+                for field in fields:
+                    if field in hash_value:
+                        del hash_value[field]
+                        count += 1
+        return count
+
+    def hlen(self, key):
+        """Return the number of fields in a hash (0 if missing)."""
+        with self._lock:
+            self._check_expiry(key)
+            value = self.data.get(key)
+            return len(value) if isinstance(value, dict) else 0
+
     def delete(self, *keys):
         """Delete one or more keys."""
         count = 0

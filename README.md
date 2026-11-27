@@ -52,10 +52,6 @@ RecommendationMLModel/
 │   ├── MICROSERVICES_README.md       # Detailed microservices guide
 │   ├── SENTIMENT_ANALYSIS_README.md  # Sentiment analysis docs
 │   └── recommendation-system-spec.md # System specifications
-├── legacy/                            # Legacy monolithic code
-│   ├── ReccommendationEngine.py      # Original recommendation engine
-│   ├── OffsetTracking.py             # Offset tracking
-│   └── SeenCache.py                  # Seen content cache
 ├── logs/                              # Service logs
 ├── .env.microservices                # Environment configuration
 └── README.md                         # This file
@@ -337,13 +333,22 @@ Services expose metrics for:
 ### Testing
 
 ```bash
-# Install dependencies for each service
+# From the repo root, install dev/test dependencies (includes redis for the RL tests)
+pip install -r requirements-dev.txt
+
+# torch is a separate CPU-wheel install, matching the core service Dockerfile:
+pip install --index-url https://download.pytorch.org/whl/cpu torch==2.1.0
+
+# Run the focused feedback regressions
+python3 test_not_interested_feedback.py
+
+# Run the RL integration smoke script
+python3 test_rl_integration.py
+
+# Install dependencies for each service when running them individually
 cd services/core-recommendations && pip install -r requirements.txt
 cd ../social-recommendations && pip install -r requirements.txt  
 cd ../comment-analysis && pip install -r requirements.txt
-
-# Run tests (implement based on your testing framework)
-pytest tests/
 ```
 
 ## 🛠️ Troubleshooting

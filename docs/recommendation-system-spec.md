@@ -94,28 +94,22 @@ New social data structures:
 - Dense layers with batch normalization (128 → 64 → 32 units)
 - Output: 32-dimensional enhanced post embedding
 
-### 3.3 Advanced Scoring Mechanisms
+### 3.3 Scoring and negative feedback
 
-Multiple scoring functions available:
+The live path uses a single scoring function:
 
 1. **Base Scoring**: `compute_scores()`
    - Cosine similarity between user and post embeddings
    - Candidate metadata enhancement
 
-2. **Socially Enhanced Scoring**: `compute_socially_enhanced_scores()`
-   - Base scores + social influence boosting
-   - Followed user preference alignment
-   - Social activity weighting
+Negative feedback ("not interested") is applied through two live mechanisms:
 
-3. **Dual Preference Scoring**: `compute_dual_preference_scores()`
-   - Positive interaction boosting (likes, saves)
-   - Negative interaction penalties (not interested)
-   - Balanced preference learning
-
-4. **Filtered Scoring**: `compute_filtered_scores()`
-   - Content safety filtering
-   - User preference-based filtering
-   - Comprehensive content analysis
+- The Spring API hard-excludes dismissed post IDs from the candidate pool, so a
+  dismissed title cannot reappear on the next request.
+- `AvoidedSignalTracker` records genre and cast/crew counts from the dismissal
+  (via `POST /interactions`), and `MetadataEnhancer.enhance_scores` applies
+  graduated soft penalties on the following requests. Undo retracts the same
+  signals via `not_interested_undo`.
 
 ## 4. Social Analysis System
 

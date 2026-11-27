@@ -156,6 +156,33 @@ class CandidatePoolCache:
             logger.warning(f"Pool pull failed (non-fatal) for user {user_id}: {e}")
             return {}
 
+    def remove_candidates(self, user_id: str, content_type: str, post_ids: List[int]) -> int:
+        """
+        Permanently drop dismissed posts from this user's pool.
+
+        The pool lives for 24h and holds up to 200 posts, so a post that was
+        scored but not yet marked shown could otherwise resurface many requests
+        later. Also mark the IDs shown so a stale in-flight API fetch cannot
+        re-offer them through filter_shown.
+        """
+        if not post_ids:
+            return 0
+        try:
+            dismissed = {int(pid) for pid in post_ids}
+            entries = self._load_pool(user_id, content_type)
+            if not entries:
+                return 0
+            kept = [e for e in entries if int(e["post_id"]) not in dismissed]
+            removed = len(entries) - len(kept)
+            if removed:
+                self._save_pool(user_id, content_type, kept)
+                self.mark_shown(user_id, content_type, list(dismissed))
+                logger.debug(f"Pool purge: user {user_id} [{content_type}] removed {removed} dismissed posts")
+            return removed
+        except Exception as e:
+            logger.warning(f"remove_candidates failed (non-fatal) for user {user_id}: {e}")
+            return 0
+
     def mark_shown(self, user_id: str, content_type: str, post_ids: List[int]) -> None:
         """
         Record post IDs that were surfaced in a recommendation response.

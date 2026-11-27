@@ -1,0 +1,7 @@
+# Dev/test dependencies for running the full ML suite from the repo root.
+# This includes the core service requirements (Flask, redis, requests, ...),
+# which import chain used by test_rl_integration.py depends on.
+-r services/core-recommendations/requirements.txt
+
+# torch is installed separately because the CPU wheel must come from the
+# PyTorch index. See README.md > Development > Testing.

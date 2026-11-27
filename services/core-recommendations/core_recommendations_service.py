@@ -23,6 +23,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), '../../shared/components
 from VectorScorer import compute_scores
 from MockRedis import MockRedis
 from CandidatePoolCache import CandidatePoolCache
+from PreferenceNormalizer import normalize_preferences
 
 # RL Integration: Import RL-enhanced version
 try:
@@ -495,20 +496,24 @@ class CoreRecommendationsService:
             enable_social = request_data.get("enableSocial", False)
             social_weight = request_data.get("socialWeight", 0.25)
             include_explanations = request_data.get("includeExplanations", True)
+            preferences = normalize_preferences(request_data.get("preferences"))
 
             logger.info(f"Processing recommendation request for user {user_id}, "
-                       f"content type: {content_type}, social: {enable_social}")
+                       f"content type: {content_type}, social: {enable_social}, "
+                       f"language preference: {preferences['contentLanguagePreference']}")
 
             # Get base recommendations
             if content_type == "trailers":
                 result = self.get_trailer_recommendations(
                     user_id=user_id, limit=limit, jwt_token=jwt_token,
-                    include_explanations=include_explanations
+                    include_explanations=include_explanations,
+                    preferences=preferences
                 )
             else:
                 result = self.get_post_recommendations(
                     user_id=user_id, limit=limit, jwt_token=jwt_token,
-                    include_explanations=include_explanations
+                    include_explanations=include_explanations,
+                    preferences=preferences
                 )
 
             # Apply social enhancement if requested
@@ -529,7 +534,8 @@ class CoreRecommendationsService:
             return _error_response(f"Error processing recommendation request: {str(e)}")
 
     def get_post_recommendations(self, user_id: str, limit: int = 20,
-                                  jwt_token: str = None, include_explanations: bool = True) -> Dict[str, Any]:
+                                  jwt_token: str = None, include_explanations: bool = True,
+                                  preferences: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Get post recommendations using the vector similarity scoring"""
         try:
             # Update JWT token for this request
@@ -612,7 +618,8 @@ class CoreRecommendationsService:
                 user_id=user_id,
                 user_vector=user_vector,
                 candidate_data=candidate_data,
-                content_type="posts"
+                content_type="posts",
+                preferences=preferences
             )
 
             # Take top results
@@ -666,7 +673,8 @@ class CoreRecommendationsService:
             return _error_response(f"Error getting post recommendations: {str(e)}")
 
     def get_trailer_recommendations(self, user_id: str, limit: int = 20,
-                                    jwt_token: str = None, include_explanations: bool = True) -> Dict[str, Any]:
+                                    jwt_token: str = None, include_explanations: bool = True,
+                                    preferences: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Get trailer recommendations using the vector similarity scoring"""
         try:
             # Update JWT token for this request
@@ -748,7 +756,8 @@ class CoreRecommendationsService:
                 user_id=user_id,
                 user_vector=user_vector,
                 candidate_data=candidate_data,
-                content_type="trailers"
+                content_type="trailers",
+                preferences=preferences
             )
 
             # Take top results
@@ -1136,7 +1145,8 @@ class CoreRecommendationsService:
         return default_vector
 
     def _score_candidates(self, user_id: str, user_vector: np.ndarray,
-                          candidate_data: Dict[str, Any], content_type: str) -> Dict[str, Any]:
+                          candidate_data: Dict[str, Any], content_type: str,
+                          preferences: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Score candidate posts using the vector similarity scoring with metadata enhancement.
 
@@ -1207,7 +1217,8 @@ class CoreRecommendationsService:
                 post_ids=post_ids,
                 base_scores=base_scores_array[0],
                 candidates=candidates,
-                content_type=content_type
+                content_type=content_type,
+                preferences=preferences
             )
             logger.info(f"Metadata enhancement complete. Enhanced score range: [{enhanced_scores.min():.4f}, {enhanced_scores.max():.4f}]")
             logger.info(f"Mean enhanced score: {enhanced_scores.mean():.4f}, Std: {enhanced_scores.std():.4f}")
@@ -1449,13 +1460,31 @@ class CoreRecommendationsService:
             if not all([user_id, post_id, interaction_type]):
                 return {"error": "userId, postId, and interactionType are required"}
 
+            if interaction_type == 'not_interested':
+                # The candidate pool survives for 24h (up to 200 posts per user).
+                # Purge the dismissed post so it cannot resurface many requests
+                # later, even if mark_shown raced with this request.
+                if self.pool_enabled:
+                    for content_type in ('posts', 'trailers'):
+                        self.pool_cache.remove_candidates(str(user_id), content_type, [int(post_id)])
+
+            # Avoidance signals are ranking inputs, not RL-learning inputs. Apply
+            # them through the base enhancer even when RL is unavailable so the
+            # dismissal HTTP response is a truthful ack for the next page.
+            signals_applied = interaction_type in ('not_interested', 'not_interested_undo')
+            if signals_applied and not hasattr(self.metadata_enhancer, 'process_user_interaction'):
+                self.metadata_enhancer.process_not_interested_feedback(
+                    str(user_id), int(post_id), increment=(interaction_type == 'not_interested')
+                )
+
             # Check if RL-enhanced metadata enhancer is available
             if not hasattr(self.metadata_enhancer, 'process_user_interaction'):
                 logger.info(f"RL not active, interaction logged but not processed: user {user_id}, post {post_id}, type {interaction_type}")
                 return {
                     "success": True,
                     "message": f"Interaction logged (RL not active): {interaction_type} for user {user_id}",
-                    "rl_processed": False
+                    "rl_processed": False,
+                    "signals_applied": signals_applied
                 }
 
             # Process through RL-enhanced metadata enhancer
@@ -1477,7 +1506,8 @@ class CoreRecommendationsService:
             return {
                 "success": True,
                 "message": f"Processed {interaction_type} interaction for user {user_id}",
-                "rl_processed": True
+                "rl_processed": True,
+                "signals_applied": signals_applied
             }
 
         except Exception as e:
