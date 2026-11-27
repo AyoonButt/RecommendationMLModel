@@ -1,14 +1,15 @@
 # Recommendation System Microservices
 
-A scalable recommendation system built with microservices architecture, featuring enhanced social features and following user vectors integration.
+A scalable recommendation system built with microservices architecture, featuring optional social context integration in the core service.
 
 ## 🏗️ Architecture Overview
 
-This repository contains a recommendation system divided into three specialized microservices:
+This repository contains a recommendation system divided into two specialized microservices:
 
-1. **Core Recommendations Service** (Port 5000) - Pure ML recommendations using Two-Tower model
-2. **Comment Analysis Service** (Port 8080) - BERT sentiment analysis and text processing
-3. **Social Recommendations Service** (Port 8081) - Social-enhanced recommendations with following user vectors
+1. **Core Recommendations Service** (Port 5000) - Pure ML recommendations using Two-Tower model, with optional in-core social context integration
+2. **Comment Analysis Service** (Port 8082) - BERT sentiment analysis and text processing
+
+> The former Social Recommendations Service (port 8081) has been retired. Social functionality is now integrated into the core service behind feature flags (default off).
 
 ## 📁 Repository Structure
 
@@ -17,9 +18,6 @@ RecommendationMLModel/
 ├── services/                          # Microservices
 │   ├── core-recommendations/          # Core ML recommendations
 │   │   ├── core_recommendations_service.py
-│   │   └── requirements.txt
-│   ├── social-recommendations/        # Social-enhanced recommendations
-│   │   ├── social_recommendations_service.py
 │   │   └── requirements.txt
 │   └── comment-analysis/              # Comment sentiment analysis
 │       ├── comment_analysis_service.py
@@ -31,18 +29,17 @@ RecommendationMLModel/
 │   │   ├── MetadataEnhancer.py       # Metadata enhancement
 │   │   ├── MockRedis.py              # Redis mock for testing
 │   │   ├── ContentFilter.py          # Content filtering
-│   │   └── SocialSignalProcessor.py  # Social signal processing
+│   │   ├── SocialSignalProcessor.py  # Social signal processing
+│   │   └── SocialContextProcessor.py # In-core social context blending
 │   └── utils/                         # Shared utilities
 ├── deployment/                        # Deployment configurations
 │   ├── docker/                        # Docker configurations
 │   │   ├── docker-compose.microservices.yml
 │   │   ├── Dockerfile.core-recommendations
-│   │   ├── Dockerfile.social-recommendations
 │   │   ├── Dockerfile.comment-analysis
 │   │   └── nginx/                     # Load balancer config
 │   └── kubernetes/                    # Kubernetes manifests
 │       ├── core-recommendations-deployment.yaml
-│       ├── social-recommendations-deployment.yaml
 │       └── comment-analysis-deployment.yaml
 ├── scripts/                           # Utility scripts
 │   ├── start_microservices.sh        # Start all services
@@ -96,8 +93,7 @@ RecommendationMLModel/
 4. **Verify Services**:
    ```bash
    curl http://localhost:5000/health  # Core Recommendations
-   curl http://localhost:8080/health  # Comment Analysis
-   curl http://localhost:8081/health  # Social Recommendations
+   curl http://localhost:8082/health  # Comment Analysis
    ```
 
 ### Docker Deployment
@@ -118,15 +114,18 @@ docker-compose -f docker-compose.microservices.yml up --build
 - Candidate fetching and scoring
 - Metadata enhancement
 - Redis caching for vectors
+- Optional in-core social context integration (feature-flagged, default off)
 - Inter-service communication
 
 **API Endpoints**:
-- `POST /recommendations` - Get recommendations (with optional social enhancement)
+- `POST /recommendations` - Get recommendations (social context applied when enabled server-side)
 - `POST /recommendations/posts` - Get post recommendations
 - `POST /recommendations/trailers` - Get trailer recommendations
+- `POST /interactions` - Record user interactions (RL learning)
 - `GET /health` - Health check
+- `GET /stats` - Service statistics (includes `socialContext` stats)
 
-### Comment Analysis Service (Port 8080)
+### Comment Analysis Service (Port 8082)
 
 **Purpose**: BERT-based sentiment analysis and text processing.
 
@@ -143,41 +142,33 @@ docker-compose -f docker-compose.microservices.yml up --build
 - `GET /comments/posts/{postId}/sentiment` - Post sentiment summary
 - `POST /comments/sentiment/batch` - Batch post sentiment
 
-### Social Recommendations Service (Port 8081)
+### Social Context Integration (in Core)
 
-**Purpose**: Social-enhanced recommendations with following user vectors.
+**Purpose**: Optional social enhancement built into the core service, feature-flagged and default OFF. There is no separate social microservice.
 
 **Key Features**:
-- Following user vectors integration
-- Social influence scoring
-- Community-based recommendations
-- Social interaction tracking
-- Sentiment-enhanced social scoring
+- Batched social context fetch from Spring: `GET /api/internal/ml/users/{userId}/social-context?contentType=POSTS&limit=40&days=30` (SERVICE role), returning a 64-d followed-user `socialVector`, `confidence`, `friendCount`, and per-post friend engagement candidates
+- Social vector blended into the user vector (weight capped by `SOCIAL_VECTOR_MAX_WEIGHT=0.35`, minimum `SOCIAL_MIN_FRIENDS=3`)
+- Friend-engaged candidates injected before scoring (cap `SOCIAL_CANDIDATE_RATIO=0.2`, shown-filtered)
+- Capped behavioral boost in MetadataEnhancer (`SOCIAL_BOOST_ENABLED`, `SOCIAL_BOOST_CAP=0.10`)
+- Consecutive-social diversity cap (`SOCIAL_DIVERSITY_MAX_CONSECUTIVE=2`)
+- "Liked by people you follow" explanation factors plus a `socialContext` response/stats block
+- Shared module: `shared/components/SocialContextProcessor.py`
 
-**API Endpoints**:
-- `POST /social/recommendations` - Pure social recommendations
-- `POST /social/enhance` - Enhance recommendations with social signals
-- `GET /social/following/{userId}/influence` - Following influence data
-- `POST /social/interactions/update` - Update social interactions
+**Feature Flags** (both default `false`):
+- `SOCIAL_CONTEXT_ENABLED`
+- `SOCIAL_BOOST_ENABLED`
+
+Who-to-follow user suggestions are handled by the REST API (separate repo) at `GET /api/users/{userId}/following/recommendations`, not by the ML services.
 
 ## 🔗 Enhanced Social Features
 
-### Following User Vectors Integration
+Social features are integrated into the core service and gated by `SOCIAL_CONTEXT_ENABLED` / `SOCIAL_BOOST_ENABLED` (both default off):
 
-The system now incorporates following user relationships to enhance recommendations:
-
-1. **Following User Profiles**: Analysis of following relationships for influence weight and preference alignment
-2. **Social Candidate Generation**: Recommendations based on followed users' interactions
-3. **Influence Scoring**: Weighted influence based on interaction patterns
-4. **Community Detection**: Content boosting within user communities
-
-### Social Signal Processing
-
-Enhanced social signals include:
-- **LIKE** (weight: 0.8) - Positive interaction
-- **SAVE** (weight: 1.0) - Strong positive signal
-- **FOLLOW** (weight: 1.2) - Relationship signal
-- **NOT_INTERESTED** (weight: -0.9) - Strong negative signal
+1. **Social Vector Blending**: Followed-user taste vector blended into the user vector, scaled by confidence and capped by `SOCIAL_VECTOR_MAX_WEIGHT`
+2. **Social Candidate Generation**: Friend-engaged posts injected into the candidate pool before scoring (shown-filtered, ratio-capped)
+3. **Behavioral Boost**: Capped social boost applied in MetadataEnhancer when `SOCIAL_BOOST_ENABLED=true`
+4. **Diversity & Explanations**: Consecutive-social diversity cap plus "Liked by people you follow" explanation factors
 
 ## 🔄 Request Flow Examples
 
@@ -188,38 +179,15 @@ curl -X POST http://localhost:5000/recommendations \
   -d '{
     "userId": "12345",
     "contentType": "posts",
-    "limit": 20,
-    "enableSocial": false
-  }'
-```
-
-### Social-Enhanced Recommendations
-```bash
-curl -X POST http://localhost:5000/recommendations \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId": "12345",
-    "contentType": "posts", 
-    "limit": 20,
-    "enableSocial": true,
-    "socialWeight": 0.3
-  }'
-```
-
-### Pure Social Recommendations
-```bash
-curl -X POST http://localhost:8081/social/recommendations \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId": "12345",
-    "contentType": "posts",
     "limit": 20
   }'
 ```
 
+Social enhancement is controlled server-side via `SOCIAL_CONTEXT_ENABLED` / `SOCIAL_BOOST_ENABLED` (default off); there are no per-request social parameters.
+
 ### Comment Sentiment Analysis
 ```bash
-curl -X POST http://localhost:8080/analyze \
+curl -X POST http://localhost:8082/analyze \
   -H "Content-Type: application/json" \
   -d '{
     "text": "This is a great post! I love it."
@@ -235,19 +203,20 @@ Key configuration options in `.env.microservices`:
 ```bash
 # Service Ports
 CORE_SERVICE_PORT=5000
-SOCIAL_SERVICE_PORT=8081  
-COMMENT_SERVICE_PORT=8080
+COMMENT_SERVICE_PORT=8082
 
 # Service URLs
 SPRING_API_URL=http://localhost:8080
-SOCIAL_SERVICE_URL=http://localhost:8081
-COMMENT_SERVICE_URL=http://localhost:8080
+COMMENT_SERVICE_URL=http://localhost:8082
 
-# Social Features
-FOLLOWING_WEIGHT=0.4
-COMMUNITY_WEIGHT=0.3
-SENTIMENT_WEIGHT=0.3
-MAX_FOLLOWING_USERS=50
+# Social Context (in core, default OFF)
+SOCIAL_CONTEXT_ENABLED=false
+SOCIAL_BOOST_ENABLED=false
+SOCIAL_VECTOR_MAX_WEIGHT=0.35
+SOCIAL_MIN_FRIENDS=3
+SOCIAL_CANDIDATE_RATIO=0.2
+SOCIAL_BOOST_CAP=0.10
+SOCIAL_DIVERSITY_MAX_CONSECUTIVE=2
 
 # ML Model
 USER_FEATURE_DIM=64
@@ -278,7 +247,7 @@ docker-compose -f docker-compose.microservices.yml build
 docker-compose -f docker-compose.microservices.yml up
 
 # Scale specific service
-docker-compose -f docker-compose.microservices.yml up --scale social-recommendations=3
+docker-compose -f docker-compose.microservices.yml up --scale core-recommendations=3
 ```
 
 ## ☸️ Kubernetes Deployment
@@ -301,8 +270,7 @@ kubectl get pods
 
 Each service provides health endpoints:
 - Core: `GET /health` - Checks model loading and Redis connectivity
-- Comment: `GET /health` - Checks BERT model and cache status  
-- Social: `GET /health` - Checks service connectivity
+- Comment: `GET /health` - Checks BERT model and cache status
 
 ### Logging
 
@@ -347,7 +315,6 @@ python3 test_rl_integration.py
 
 # Install dependencies for each service when running them individually
 cd services/core-recommendations && pip install -r requirements.txt
-cd ../social-recommendations && pip install -r requirements.txt  
 cd ../comment-analysis && pip install -r requirements.txt
 ```
 
@@ -380,13 +347,11 @@ cd ../comment-analysis && pip install -r requirements.txt
 ```bash
 # Check service status
 curl http://localhost:5000/health
-curl http://localhost:8080/health
-curl http://localhost:8081/health
+curl http://localhost:8082/health
 
 # View logs
 tail -f logs/core-recommendations.log
 tail -f logs/comment-analysis.log
-tail -f logs/social-recommendations.log
 
 # Test basic functionality
 curl -X POST http://localhost:5000/recommendations \
@@ -430,4 +395,4 @@ For issues and questions:
 
 ---
 
-This microservices architecture provides a scalable, maintainable foundation for the recommendation system with enhanced social features and following user vectors integration.
+This microservices architecture provides a scalable, maintainable foundation for the recommendation system with optional in-core social context integration.

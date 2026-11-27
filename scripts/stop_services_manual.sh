@@ -34,13 +34,11 @@ stop_service_simple() {
 
 # Stop services
 stop_service_simple "core-recommendations"
-stop_service_simple "social-recommendations"
 stop_service_simple "comment-analysis"
 
 # Clean up any remaining processes
 echo "🧹 Cleaning up remaining processes..."
 pkill -f "core_recommendations_service.py" 2>/dev/null
-pkill -f "social_recommendations_service.py" 2>/dev/null  
 pkill -f "comment_analysis_service.py" 2>/dev/null
 
 echo ""

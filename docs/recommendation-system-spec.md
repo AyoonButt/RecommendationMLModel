@@ -249,16 +249,18 @@ Negative feedback ("not interested") is applied through two live mechanisms:
 
 ### 7.1 Core Recommendation Endpoints
 
-- `POST /recommendations` - Basic personalized recommendations
-- `POST /recommendations/social` - Socially enhanced recommendations
-- `POST /recommendations/dual-preference` - Dual preference boosted recommendations
-- `POST /recommendations/filtered` - Fully filtered recommendations
+- `POST /recommendations` - Basic personalized recommendations (optional in-core social context)
+- `POST /recommendations/posts` - Post recommendations
+- `POST /recommendations/trailers` - Trailer recommendations
+- `POST /interactions` - Record user interactions for RL learning
+- `GET /health` - Service health
+- `GET /stats` - Service statistics (includes social context stats)
 
-### 7.2 Social Analysis Endpoints
+### 7.2 Social Context Integration
 
-- `POST /interactions/update` - Update user social interactions
-- `GET /social/stats` - Social processor statistics
-- `GET /social/users/:userId/influence` - User social influence data
+- Social enhancement runs inside the core service when `SOCIAL_CONTEXT_ENABLED=true`.
+- Behavioral social boost runs when `SOCIAL_BOOST_ENABLED=true`.
+- Spring exposes `GET /api/internal/ml/users/{userId}/social-context?contentType=POSTS&limit=40&days=30` for the core service.
 
 ### 7.3 Content Filtering Endpoints
 

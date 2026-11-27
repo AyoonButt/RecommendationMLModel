@@ -35,14 +35,12 @@ stop_service() {
 
 # Stop services in reverse order
 stop_service "core-recommendations"
-stop_service "social-recommendations" 
 stop_service "comment-analysis"
 
 # Also kill any remaining Python processes running our services
 echo "Cleaning up any remaining service processes..."
 
 pkill -f "core_recommendations_service.py" 2>/dev/null
-pkill -f "social_recommendations_service.py" 2>/dev/null
 pkill -f "comment_analysis_service.py" 2>/dev/null
 
 echo ""

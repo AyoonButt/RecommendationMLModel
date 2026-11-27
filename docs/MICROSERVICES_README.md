@@ -1,14 +1,15 @@
 # Recommendation System Microservices Architecture
 
-This document describes the 3-microservice architecture for the recommendation system with enhanced social features and following user vectors integration.
+This document describes the 2-microservice architecture for the recommendation system with optional in-core social context integration.
 
 ## Architecture Overview
 
-The recommendation system has been refactored from a monolithic service into three specialized microservices:
+The recommendation system has been refactored from a monolithic service into two specialized microservices:
 
-1. **Core Recommendations Service** (Port 5000) - Pure ML recommendations using Two-Tower model
-2. **Comment Analysis Service** (Port 8080) - BERT sentiment analysis and text processing  
-3. **Social Recommendations Service** (Port 8081) - Social-enhanced recommendations with following user vectors
+1. **Core Recommendations Service** (Port 5000) - Pure ML recommendations using Two-Tower model, with optional in-core social context integration
+2. **Comment Analysis Service** (Port 8082) - BERT sentiment analysis and text processing
+
+> The former Social Recommendations Service (port 8081) has been retired. Social functionality is now integrated into the core service behind feature flags (default off).
 
 ## Services Detail
 
@@ -19,38 +20,39 @@ The recommendation system has been refactored from a monolithic service into thr
 - Candidate fetching and base scoring
 - User/post vector management and caching
 - Metadata enhancement
-- Orchestrates social enhancement via service calls
+- Optional in-core social context integration (feature-flagged, default off)
 
 **Key Features:**
 - Two-Tower neural network for user-post similarity
 - Redis caching for user/post vectors
 - Metadata-enhanced scoring
-- Inter-service communication with social and comment services
+- Inter-service communication with the comment service and Spring API
 - Cursor-based pagination support
 
 **API Endpoints:**
 ```
-POST /recommendations - Get recommendations with optional social enhancement
+POST /recommendations - Get recommendations (social context applied when enabled server-side)
 POST /recommendations/posts - Get post recommendations  
 POST /recommendations/trailers - Get trailer recommendations
-POST /recommendations/social - Get social recommendations (proxied)
+POST /interactions - Record user interactions (RL learning)
 GET /health - Health check
-GET /stats - Service statistics
+GET /stats - Service statistics (includes socialContext stats)
 ```
 
 **Environment Variables:**
 ```
 PORT=5000
 SPRING_API_URL=http://localhost:8080
-SOCIAL_SERVICE_URL=http://localhost:8081
-COMMENT_SERVICE_URL=http://localhost:8080
+COMMENT_SERVICE_URL=http://localhost:8082
 REDIS_HOST=localhost
 REDIS_PORT=6379
 USER_FEATURE_DIM=64
 EMBEDDING_DIM=32
+SOCIAL_CONTEXT_ENABLED=false
+SOCIAL_BOOST_ENABLED=false
 ```
 
-### 2. Comment Analysis Service (Port 8080)
+### 2. Comment Analysis Service (Port 8082)
 
 **Responsibilities:**
 - BERT-based sentiment analysis for comments and posts
@@ -81,76 +83,53 @@ GET /stats - Service statistics
 
 **Environment Variables:**
 ```
-PORT=8080
+PORT=8082
 BERT_MODEL=nlptown/bert-base-multilingual-uncased-sentiment
 SENTIMENT_CACHE_SIZE=2000
 CACHE_TTL=7200
 SPRING_API_URL=http://localhost:8080
 ```
 
-### 3. Social Recommendations Service (Port 8081)
+### Social Context Integration (in Core)
+
+Social functionality is integrated into the core service (no separate social microservice), feature-flagged and default OFF.
 
 **Responsibilities:**
-- Social signal processing and boosting
-- Following user vectors integration
-- Social influence calculation based on followed users
-- Community-based recommendation enhancement
-- Social interaction tracking and management
+- Fetch batched followed-user social context from the Spring API (SERVICE role):
+  `GET /api/internal/ml/users/{userId}/social-context?contentType=POSTS&limit=40&days=30`
+  returning a 64-d `socialVector`, `confidence`, `friendCount`, and per-post friend engagement candidates
+- Blend the social vector into the user vector (weight capped by `SOCIAL_VECTOR_MAX_WEIGHT=0.35`, minimum `SOCIAL_MIN_FRIENDS=3`)
+- Inject friend-engaged candidates before scoring (cap `SOCIAL_CANDIDATE_RATIO=0.2`, shown-filtered)
+- Apply a capped behavioral boost in MetadataEnhancer (`SOCIAL_BOOST_ENABLED`, `SOCIAL_BOOST_CAP=0.10`)
+- Enforce a consecutive-social diversity cap (`SOCIAL_DIVERSITY_MAX_CONSECUTIVE=2`)
+- Add "Liked by people you follow" explanation factors and a `socialContext` response/stats block
 
-**Key Features:**
-- Following user influence scoring
-- Social boost factor calculation
-- Sentiment-enhanced social scoring
-- Social interaction tracking (likes, saves, follows)
-- Community influence detection
-- Dual preference boosting (positive/negative interactions)
+**Shared Module:** `shared/components/SocialContextProcessor.py`
 
-**API Endpoints:**
+**Environment Variables (core service):**
 ```
-POST /social/recommendations - Get purely social recommendations
-POST /social/enhance - Enhance recommendations with social signals
-POST /social/interactions/update - Update social interaction data
-GET /social/following/{userId}/influence - Get following influence data
-GET /health - Health check
-GET /stats - Service statistics
+SOCIAL_CONTEXT_ENABLED=false
+SOCIAL_BOOST_ENABLED=false
+SOCIAL_VECTOR_MAX_WEIGHT=0.35
+SOCIAL_MIN_FRIENDS=3
+SOCIAL_CANDIDATE_RATIO=0.2
+SOCIAL_BOOST_CAP=0.10
+SOCIAL_DIVERSITY_MAX_CONSECUTIVE=2
 ```
 
-**Environment Variables:**
-```
-PORT=8081
-COMMENT_ANALYSIS_SERVICE_URL=http://localhost:8080
-CORE_RECOMMENDATIONS_SERVICE_URL=http://localhost:5000
-SPRING_API_URL=http://localhost:8080
-FOLLOWING_WEIGHT=0.4
-COMMUNITY_WEIGHT=0.3
-SENTIMENT_WEIGHT=0.3
-MAX_FOLLOWING_USERS=50
-CACHE_TTL=1800
-```
+Who-to-follow user suggestions are handled by the REST API (separate repo) at `GET /api/users/{userId}/following/recommendations` (scored using mutual connections, Jaccard similarity, taste-vector cosine, genre overlap, recency, and popularity, with cursor paging), not by the ML services.
 
 ## Enhanced Social Features
 
-### Following User Vectors Integration
+Social features run inside the core service when `SOCIAL_CONTEXT_ENABLED=true` (default `false`):
 
-The social service now incorporates following user vectors to enhance recommendations:
+1. **Social Vector Blending**: The followed-user taste vector from the Spring social-context endpoint is blended into the user vector, scaled by confidence and capped by `SOCIAL_VECTOR_MAX_WEIGHT`.
 
-1. **Following User Profiles**: Each user's following relationships are analyzed for influence weight, preference alignment, and interaction frequency.
+2. **Social Candidate Generation**: Posts that followed users engaged with are injected into the candidate pool before scoring (shown-filtered, capped by `SOCIAL_CANDIDATE_RATIO`).
 
-2. **Social Candidate Generation**: Recommendations are generated based on content that followed users have positively interacted with.
+3. **Behavioral Boost**: A capped social boost is applied in MetadataEnhancer when `SOCIAL_BOOST_ENABLED=true` (default `false`, cap `SOCIAL_BOOST_CAP=0.10`).
 
-3. **Influence Scoring**: Following users are weighted by their influence on the target user based on interaction patterns and mutual connections.
-
-4. **Community Detection**: Users with similar following patterns receive boosted recommendations for content popular within their community.
-
-### Social Signal Processing
-
-Enhanced social signals include:
-- **LIKE**: Positive interaction (weight: 0.8)
-- **SAVE**: Strong positive signal (weight: 1.0)  
-- **COMMENT_POSITIVE**: Engagement signal (weight: 0.6)
-- **VIEW_TIME_HIGH**: Attention signal (weight: 0.4)
-- **NOT_INTERESTED**: Strong negative signal (weight: -0.9)
-- **FOLLOW/UNFOLLOW**: Relationship signals (weight: ±1.2)
+4. **Diversity & Explanations**: A consecutive-social diversity cap (`SOCIAL_DIVERSITY_MAX_CONSECUTIVE=2`) limits runs of socially boosted items, and explanations include "Liked by people you follow" factors.
 
 ## Service Communication
 
@@ -161,14 +140,9 @@ Enhanced social signals include:
    Client → Core Service → [Candidate Fetch] → [ML Scoring] → Response
    ```
 
-2. **Social-Enhanced Recommendations**:
+2. **Social-Enhanced Recommendations** (when `SOCIAL_CONTEXT_ENABLED=true`):
    ```
-   Client → Core Service → [Base Scoring] → Social Service → [Social Enhancement] → Response
-   ```
-
-3. **Social-Only Recommendations**:
-   ```
-   Client → Core Service → Social Service → Comment Service → [Sentiment Data] → Response
+   Client → Core Service → [Spring Social-Context Fetch] → [Vector Blend + Candidate Injection] → [ML Scoring] → Response
    ```
 
 ### Inter-Service Communication
@@ -202,7 +176,6 @@ Services communicate via HTTP REST APIs with:
    
    # Start services (in separate terminals)
    python comment_analysis_service.py
-   python social_recommendations_service.py  
    python core_recommendations_service.py
    ```
 
@@ -216,7 +189,7 @@ docker-compose -f docker-compose.microservices.yml up --build
 docker-compose -f docker-compose.microservices.yml up core-recommendations
 
 # Scale services
-docker-compose -f docker-compose.microservices.yml up --scale social-recommendations=2
+docker-compose -f docker-compose.microservices.yml up --scale core-recommendations=2
 ```
 
 ### Production Deployment
@@ -235,7 +208,6 @@ For production, consider:
 Each service provides health checks at `/health`:
 - **Core Service**: Checks model loading and Redis connectivity
 - **Comment Service**: Checks BERT model availability and cache status
-- **Social Service**: Checks service connectivity and cache status
 
 ### Metrics
 
@@ -294,7 +266,7 @@ Sensitive configuration:
 ### Caching Strategy
 
 - **Redis**: User/post vectors, sentiment analysis results
-- **Service-level caching**: Following user profiles, social signals
+- **Service-level caching**: Candidate pools, metadata
 - **TTL management**: Different cache lifetimes based on data type
 - **Cache invalidation**: Smart invalidation on user interactions
 
@@ -316,7 +288,6 @@ Sensitive configuration:
 
 2. **Gradual Migration**:
    - Start with comment analysis service
-   - Add social service while keeping monolith
    - Switch core service last
 
 3. **Testing**:
@@ -339,57 +310,19 @@ curl -X POST http://localhost:5000/recommendations \
   -d '{
     "userId": "12345",
     "contentType": "posts",
-    "limit": 20,
-    "enableSocial": false
-  }'
-```
-
-### Get Social-Enhanced Recommendations
-
-```bash
-curl -X POST http://localhost:5000/recommendations \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId": "12345", 
-    "contentType": "posts",
-    "limit": 20,
-    "enableSocial": true,
-    "socialWeight": 0.3
-  }'
-```
-
-### Get Social-Only Recommendations
-
-```bash
-curl -X POST http://localhost:8081/social/recommendations \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId": "12345",
-    "contentType": "posts", 
     "limit": 20
   }'
 ```
 
+Social enhancement is controlled server-side via `SOCIAL_CONTEXT_ENABLED` / `SOCIAL_BOOST_ENABLED` (default off); there are no per-request social parameters.
+
 ### Analyze Comment Sentiment
 
 ```bash
-curl -X POST http://localhost:8080/analyze \
+curl -X POST http://localhost:8082/analyze \
   -H "Content-Type: application/json" \
   -d '{
     "text": "This is a great post! I love it."
-  }'
-```
-
-### Update Social Interaction
-
-```bash
-curl -X POST http://localhost:8081/social/interactions/update \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId": 12345,
-    "postId": 67890,
-    "interactionType": "like",
-    "strength": 1.0
   }'
 ```
 
@@ -422,13 +355,11 @@ curl -X POST http://localhost:8081/social/interactions/update \
 ```bash
 # Check service health
 curl http://localhost:5000/health
-curl http://localhost:8080/health  
-curl http://localhost:8081/health
+curl http://localhost:8082/health  
 
 # Check service stats
 curl http://localhost:5000/stats
-curl http://localhost:8080/stats
-curl http://localhost:8081/stats
+curl http://localhost:8082/stats
 
 # Test Redis connection
 redis-cli ping
@@ -436,7 +367,6 @@ redis-cli ping
 # Check service logs
 tail -f logs/core-recommendations.log
 tail -f logs/comment-analysis.log
-tail -f logs/social-recommendations.log
 
 # Test service communication
 curl -X POST http://localhost:5000/recommendations \
@@ -464,8 +394,7 @@ curl -X POST http://localhost:5000/recommendations \
 
 ### Service Dependencies
 
-- **Core Service**: VectorScorer, MetadataEnhancer, MockRedis
+- **Core Service**: VectorScorer, MetadataEnhancer, MockRedis, SocialContextProcessor
 - **Comment Service**: Transformers, torch, flask
-- **Social Service**: numpy, requests, flask
 
-This architecture provides a scalable, maintainable foundation for the recommendation system with enhanced social features and following user vectors integration.
+This architecture provides a scalable, maintainable foundation for the recommendation system with optional in-core social context integration.

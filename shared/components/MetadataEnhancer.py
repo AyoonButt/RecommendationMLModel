@@ -192,6 +192,7 @@ def _preference_soft_multiplier(post_meta: Dict, preferences: Optional[Dict]) ->
     return max(0.25, 1.0 + score)
 
 from AvoidedSignalTracker import AvoidedSignalTracker
+from SocialContextProcessor import compute_social_boost
 
 
 def extract_person_ids(post_metadata: Dict, max_cast: int = 5) -> List[int]:
@@ -311,6 +312,9 @@ class MetadataEnhancer:
         # PostLanguagesRepository.findScoredCandidates) still compete, just at a
         # disadvantage, rather than relying solely on how infrequently they're included.
         self.resurfaced_favorite_discount = float(os.environ.get('RESURFACED_FAVORITE_DISCOUNT', '0.5'))
+
+        self.social_boost_enabled = os.environ.get('SOCIAL_BOOST_ENABLED', 'false').lower() == 'true'
+        self.social_boost_cap = float(os.environ.get('SOCIAL_BOOST_CAP', '0.10'))
 
         logger.info(f"TMDB ToS Compliant MetadataEnhancer initialized")
         logger.info(f"Velocity boost: enabled={self.velocity_boost_enabled}, "
@@ -499,6 +503,11 @@ class MetadataEnhancer:
                 # PREFER_SELECTED language). Never a hard filter.
                 if post_metadata and preferences:
                     enhanced_scores[i] *= _preference_soft_multiplier(post_metadata, preferences)
+
+                if candidate_meta and self.social_boost_enabled:
+                    source_details = candidate_meta.get('metadata', {}).get('sourceDetails', {})
+                    if source_details.get('isSocialCandidate'):
+                        enhanced_scores[i] *= compute_social_boost(source_details, self.social_boost_cap)
 
             # Cap heuristic influence: blend 60% cosine / 40% heuristics so
             # multiplicative boosts cannot overwhelm the base similarity signal.
