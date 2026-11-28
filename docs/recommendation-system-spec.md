@@ -111,6 +111,31 @@ Negative feedback ("not interested") is applied through two live mechanisms:
   graduated soft penalties on the following requests. Undo retracts the same
   signals via `not_interested_undo`.
 
+### 3.3.1 Title-tracking states and rating signals
+
+`POST /interactions` with `interactionType: "title_tracking_status"` carries
+`status` (`want`/`watching`/`watched`), `rating` (1-5, only meaningful when
+watched), `previousStatus`, and `previousRating`. Spring resolves the local
+`postId` from `(tmdbId, mediaType)`; the ML service never receives private note
+text or TV progress (`lastSeason`/`lastEpisode`), and neither has any ranking
+effect.
+
+- `watched` hard-purges the post from both the `posts` and `trailers` 24h
+  candidate pools via `CandidatePoolCache.remove_candidates`, including the
+  shown-ID set so a stale scored-but-not-shown card cannot resurface.
+- Ratings 4-5 record a positive taste signal, ratings 1-2 a soft-avoid signal,
+  and rating 3 is neutral. Rating changes retract the previous bucket, and
+  leaving `watched` retracts the watched-rating signal entirely.
+- Tracking signals live in their own Redis namespace
+  (`tracking_rating:positive:{user_id}`, `tracking_rating:soft_avoid:{user_id}`,
+  `tracking_state:want:{user_id}`) and are applied as bounded score multipliers.
+  They never write to `avoided_signals:*`, `softAvoidGenreIds`, or
+  `excludedTmdbIds`, which remain limited to not-interested/vibe feedback.
+- `want` adds only a small multiplier and keeps the title eligible; `watching`
+  is ranking-neutral. The handler returns `signals_applied: true` even when RL
+  is inactive; the ack means signals were applied, not that RL training ran.
+  Tracking does not reuse like/save/not_interested RL rewards.
+
 ## 4. Social Analysis System
 
 ### 4.1 Social Signal Processor

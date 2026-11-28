@@ -192,6 +192,7 @@ def _preference_soft_multiplier(post_meta: Dict, preferences: Optional[Dict]) ->
     return max(0.25, 1.0 + score)
 
 from AvoidedSignalTracker import AvoidedSignalTracker
+from TrackingSignalTracker import TrackingSignalTracker
 from SocialContextProcessor import compute_social_boost
 
 
@@ -245,6 +246,18 @@ class MetadataEnhancer:
     - Engagement velocity boosting for trending content
     - Behavioral genre preferences for personalization
     """
+
+    # Class defaults also cover lightweight instances created by tests that
+    # bypass __init__ to exercise the scoring/signal paths directly.
+    tracking_signal_enabled = True
+    tracking_positive_boost_per_count = 0.05
+    tracking_positive_boost_cap = 0.15
+    tracking_soft_avoid_penalty_per_count = 0.06
+    tracking_soft_avoid_penalty_cap = 0.18
+    tracking_want_boost_per_count = 0.02
+    tracking_want_boost_cap = 0.06
+    tracking_min_multiplier = 0.7
+    tracking_max_multiplier = 1.2
 
     def __init__(self, api_base_url: str, redis_client=None, cache_ttl: int = 3600):
         """
@@ -307,6 +320,21 @@ class MetadataEnhancer:
         self.avoided_signal_penalty_per_count = float(os.environ.get('AVOIDED_SIGNAL_PENALTY_PER_COUNT', '0.15'))
         self.avoided_signal_min_penalty_factor = float(os.environ.get('AVOIDED_SIGNAL_MIN_PENALTY_FACTOR', '0.2'))
 
+        # Title-tracking signals (separate namespace from not_interested/vibe signals).
+        # Ratings only mean something once a title is watched; "want" is a small
+        # intent boost. All factors are bounded and further diluted by the
+        # 60/40 cosine/heuristic blend at the end of enhance_scores.
+        self.tracking_signal_tracker = TrackingSignalTracker(redis_client)
+        self.tracking_signal_enabled = os.environ.get('TRACKING_SIGNAL_ENABLED', 'true').lower() == 'true'
+        self.tracking_positive_boost_per_count = float(os.environ.get('TRACKING_POSITIVE_BOOST_PER_COUNT', '0.05'))
+        self.tracking_positive_boost_cap = float(os.environ.get('TRACKING_POSITIVE_BOOST_CAP', '0.15'))
+        self.tracking_soft_avoid_penalty_per_count = float(os.environ.get('TRACKING_SOFT_AVOID_PENALTY_PER_COUNT', '0.06'))
+        self.tracking_soft_avoid_penalty_cap = float(os.environ.get('TRACKING_SOFT_AVOID_PENALTY_CAP', '0.18'))
+        self.tracking_want_boost_per_count = float(os.environ.get('TRACKING_WANT_BOOST_PER_COUNT', '0.02'))
+        self.tracking_want_boost_cap = float(os.environ.get('TRACKING_WANT_BOOST_CAP', '0.06'))
+        self.tracking_min_multiplier = float(os.environ.get('TRACKING_MIN_MULTIPLIER', '0.7'))
+        self.tracking_max_multiplier = float(os.environ.get('TRACKING_MAX_MULTIPLIER', '1.2'))
+
         # Resurfaced-favorite discount: candidates liked/saved long enough ago that the
         # DB query's rare-resurface gate let them back into the pool (see
         # PostLanguagesRepository.findScoredCandidates) still compete, just at a
@@ -326,6 +354,11 @@ class MetadataEnhancer:
         logger.info(f"Avoided signal penalty: enabled={self.avoided_signal_penalty_enabled}, "
                    f"per_count={self.avoided_signal_penalty_per_count}, "
                    f"min_factor={self.avoided_signal_min_penalty_factor}")
+
+        logger.info(f"Tracking signals: enabled={self.tracking_signal_enabled}, "
+                    f"positive_cap={self.tracking_positive_boost_cap}, "
+                    f"soft_avoid_cap={self.tracking_soft_avoid_penalty_cap}, "
+                    f"want_cap={self.tracking_want_boost_cap}")
 
     def process_not_interested_feedback(self, user_id: str, post_id: int, increment: bool) -> None:
         """
@@ -360,6 +393,140 @@ class MetadataEnhancer:
         except Exception as e:
             logger.warning(f"Error updating avoided signals for user {user_id}, post {post_id}: {e}")
 
+    @staticmethod
+    def _tracking_rating_signal(status, rating):
+        """Bucket a watched rating; neutral for 3, missing, or out-of-range ratings."""
+        if (status or '').lower() != 'watched' or rating is None:
+            return None
+        try:
+            value = int(rating)
+        except (TypeError, ValueError):
+            return None
+        if value < 1 or value > 5:
+            return None
+        if value >= 4:
+            return 'positive'
+        if value <= 2:
+            return 'soft_avoid'
+        return None
+
+    def process_tracking_status_feedback(self, user_id: str, post_id: int, status: str,
+                                         rating=None, previous_status=None,
+                                         previous_rating=None) -> None:
+        """
+        Apply/retract title-tracking signals for one status transition.
+
+        Only status and rating are consumed. Private note text and TV progress
+        (lastSeason/lastEpisode) are never passed in, stored, or scored.
+
+        Idempotence: repeated transitions with the same status/rating do not
+        stack counts; a rating change between buckets retracts the old bucket;
+        leaving 'watched' retracts its rating signal. 'want' is a small separate
+        intent signal that is removed as soon as the status moves on.
+        'watching' has no ranking signal of its own (neutral).
+        """
+        tracker = getattr(self, 'tracking_signal_tracker', None)
+        if tracker is None or not getattr(self, 'tracking_signal_enabled', True):
+            return
+
+        status = (status or '').lower()
+        previous_status = (previous_status or '').lower()
+        try:
+            post_metadata = self._get_cached_metadata(f"post:{post_id}")
+            if not post_metadata:
+                logger.warning(f"Cannot update tracking signals: no metadata for post {post_id}")
+                return
+
+            genres = list(_get_post_genre_names(post_metadata))
+            person_ids = extract_person_ids(post_metadata)
+
+            want_now = status == 'want'
+            want_before = previous_status == 'want'
+            if want_now != want_before:
+                action = tracker.record if want_now else tracker.remove
+                action(user_id, 'want', genres, person_ids)
+
+            # Tolerate a partial context that supplies a previous rating but
+            # omits the previous status: that rating can only be from watched.
+            # Likewise, a stale previous rating on a re-watch/rating change must
+            # still be retracted before the new bucket is recorded.
+            if previous_rating is not None and status == 'watched' and \
+                    previous_status != 'watched':
+                previous_status = 'watched'
+
+            current_signal = self._tracking_rating_signal(status, rating)
+            previous_signal = self._tracking_rating_signal(previous_status, previous_rating)
+            if current_signal != previous_signal:
+                if previous_signal:
+                    tracker.remove(user_id, previous_signal, genres, person_ids)
+                if current_signal:
+                    tracker.record(user_id, current_signal, genres, person_ids)
+
+            logger.debug(f"Updated tracking signals for user {user_id}, post {post_id}: "
+                         f"{status} (rating={rating}), previous={previous_status} "
+                         f"(rating={previous_rating})")
+        except Exception as e:
+            logger.warning(f"Error updating tracking signals for user {user_id}, "
+                           f"post {post_id}: {e}")
+
+    def _get_tracking_counts(self, user_id: str) -> Dict[str, Dict[str, int]]:
+        """Fetch tracking counts fresh each request, like the avoided counts."""
+        tracker = getattr(self, 'tracking_signal_tracker', None)
+        if tracker is None or not getattr(self, 'tracking_signal_enabled', True):
+            return {}
+        return {
+            signal: tracker.get_counts(user_id, signal)
+            for signal in ('positive', 'soft_avoid', 'want')
+        }
+
+    def _calculate_tracking_multiplier(self, post_metadata: Dict,
+                                       tracking_counts: Dict[str, Dict[str, int]]) -> float:
+        """Bounded multiplier from tracking taste/intent signals on this post."""
+        genres = set(_get_post_genre_names(post_metadata))
+        person_ids = {str(pid) for pid in extract_person_ids(post_metadata)}
+
+        def matching_fields(counts: Dict[str, int]) -> int:
+            matches = 0
+            for field, count in counts.items():
+                try:
+                    if int(count) <= 0:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                if str(field) in genres or str(field) in person_ids:
+                    matches += 1
+                    if matches >= 3:  # same saturation rule as other heuristics
+                        break
+            return matches
+
+        factor = 1.0
+        positive = tracking_counts.get('positive') or {}
+        if positive:
+            factor *= 1.0 + min(
+                matching_fields(positive) * self.tracking_positive_boost_per_count,
+                self.tracking_positive_boost_cap,
+            )
+
+        soft_avoid = tracking_counts.get('soft_avoid') or {}
+        if soft_avoid:
+            factor *= max(
+                1.0 - min(
+                    matching_fields(soft_avoid) * self.tracking_soft_avoid_penalty_per_count,
+                    self.tracking_soft_avoid_penalty_cap,
+                ),
+                0.0,
+            )
+
+        want = tracking_counts.get('want') or {}
+        if want:
+            factor *= 1.0 + min(
+                matching_fields(want) * self.tracking_want_boost_per_count,
+                self.tracking_want_boost_cap,
+            )
+
+        return max(self.tracking_min_multiplier,
+                   min(self.tracking_max_multiplier, factor))
+
     def set_jwt_token(self, token: str):
         """Update the JWT token used for API authentication."""
         self._jwt_token = token
@@ -387,6 +554,8 @@ class MetadataEnhancer:
             the positive counterpart to 2, which only ever penalizes)
         2b. Avoided-genre soft penalty (graduated, based on not_interested history)
         2c. Avoided-person soft penalty (graduated, cast/crew, based on not_interested history)
+        2d. Title-tracking signals (separate namespace: high-rated boost, low-rated
+            soft-avoid, small "want" boost; never a hard filter)
         3. Behavioral engagement boost (app data ONLY)
         4. Engagement velocity boost (trending content)
 
@@ -428,6 +597,10 @@ class MetadataEnhancer:
             if self.avoided_signal_penalty_enabled:
                 avoided_genre_counts = self.avoided_signal_tracker.get_counts(user_id, 'genre')
                 avoided_person_counts = self.avoided_signal_tracker.get_counts(user_id, 'person')
+
+            # Fresh on every call (not via the hourly user-metadata cache), so a
+            # tracking status change affects the very next recommendation.
+            tracking_counts = self._get_tracking_counts(user_id)
 
             # Candidates the user liked/saved long enough ago that they passed the
             # rare-resurface gate in the candidate query (see
@@ -498,6 +671,14 @@ class MetadataEnhancer:
                     )
                     if is_resurfaced:
                         enhanced_scores[i] *= self.resurfaced_favorite_discount
+
+                # Step 2d: Title-tracking taste/intent signals. Always a soft
+                # multiplier: a tracked title stays eligible, and these factors
+                # are bounded before the 60/40 heuristic blend below.
+                if post_metadata and tracking_counts:
+                    enhanced_scores[i] *= self._calculate_tracking_multiplier(
+                        post_metadata, tracking_counts
+                    )
 
                 # Step 3c: Request-supplied soft signals (genres, vibe rejects,
                 # PREFER_SELECTED language). Never a hard filter.

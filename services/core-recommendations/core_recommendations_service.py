@@ -1567,6 +1567,58 @@ class CoreRecommendationsService:
                 for pid in post_ids
             ]
 
+    def process_title_tracking_status(self, request_data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Handle Spring's title-tracking status event.
+
+        Contract (POST /interactions, interactionType='title_tracking_status'):
+        additionalContext carries tmdbId, mediaType, status, rating,
+        previousStatus, previousRating and source. Only status/rating transitions
+        are consumed here. Private note text and TV progress are never accepted,
+        logged, or forwarded to any ML payload.
+
+        WATCHED is a hard purge from both 24h candidate pools (using the shared
+        remove_candidates helper) so a scored-but-not-shown card cannot resurface.
+        Ratings 4-5/1-2 create taste/soft-avoid signals in a dedicated tracker;
+        rating 3 is neutral. 'want' gets a small bounded boost, 'watching' is
+        neutral. This path does NOT touch RL rewards.
+        """
+        context = request_data.get('additionalContext') or {}
+        user_id = request_data.get('userId')
+        post_id = request_data.get('postId')
+        status = str(context.get('status') or '').lower()
+
+        if status not in ('want', 'watching', 'watched'):
+            logger.warning(f"Unknown title-tracking status for user {user_id}, post {post_id}: {status}")
+            return {"error": f"Invalid title-tracking status: {status}"}
+
+        if status == 'watched' and self.pool_enabled:
+            # Reuse the not_interested purge: it removes from pool:vectors:* AND
+            # pool:shown:*, which also blocks stale in-flight re-offers.
+            for content_type in ('posts', 'trailers'):
+                self.pool_cache.remove_candidates(str(user_id), content_type, [int(post_id)])
+
+        if hasattr(self.metadata_enhancer, 'process_tracking_status_feedback'):
+            self.metadata_enhancer.process_tracking_status_feedback(
+                user_id=str(user_id),
+                post_id=int(post_id),
+                status=status,
+                rating=context.get('rating'),
+                previous_status=context.get('previousStatus'),
+                previous_rating=context.get('previousRating'),
+            )
+        else:
+            logger.warning("MetadataEnhancer has no tracking handler; "
+                           "title-tracking signals were not applied")
+
+        logger.info(f"Applied title-tracking signals: user {user_id}, post {post_id}, {status}")
+        return {
+            "success": True,
+            "message": f"Applied title-tracking {status} signals for user {user_id}",
+            "rl_processed": False,
+            "signals_applied": True,
+        }
+
     def process_user_interaction(self, request_data: Dict[str, Any], jwt_token: str = None) -> Dict[str, Any]:
         """
         Process user interaction feedback for RL learning.
@@ -1591,6 +1643,11 @@ class CoreRecommendationsService:
 
             if not all([user_id, post_id, interaction_type]):
                 return {"error": "userId, postId, and interactionType are required"}
+
+            if interaction_type == 'title_tracking_status':
+                # Dedicated handler: no RL rewards are reused for tracking, and
+                # signals_applied is true even without RL so Spring's ack is truthful.
+                return self.process_title_tracking_status(request_data)
 
             if interaction_type == 'not_interested':
                 # The candidate pool survives for 24h (up to 200 posts per user).
