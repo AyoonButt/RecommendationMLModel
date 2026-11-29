@@ -29,6 +29,7 @@ COPY services/comment-analysis/requirements.txt .
 # The cache mount keeps wheels between builds; --no-cache-dir is deliberately
 # not used, as it would defeat it.
 RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install typing-extensions==4.10.0 && \
     pip install --index-url https://download.pytorch.org/whl/cpu torch==2.0.1 && \
     pip install -r requirements.txt
 
