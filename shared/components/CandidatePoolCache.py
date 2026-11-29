@@ -23,28 +23,45 @@ class CandidatePoolCache:
     downstream at scoring time using live metadata.
     """
 
-    def __init__(self, redis_client, pool_ttl: int = POOL_TTL_DEFAULT, pool_cap: int = POOL_CAP):
+    def __init__(self, redis_client, pool_ttl: int = POOL_TTL_DEFAULT, pool_cap: int = POOL_CAP,
+                 fingerprint: Optional[str] = None):
         self.redis_client = redis_client
         self.pool_ttl = pool_ttl
         self.pool_cap = pool_cap
+        self.fingerprint = fingerprint
 
     # ------------------------------------------------------------------ keys
 
-    def _pool_key(self, user_id: str, content_type: str) -> str:
-        return f"pool:vectors:{user_id}:{content_type}"
+    @staticmethod
+    def _scoped_key(namespace: str, user_id: str, content_type: str,
+                    fingerprint: Optional[str]) -> str:
+        active = fingerprint or ''
+        if active:
+            return f"{namespace}:{user_id}:{content_type}:{active}"
+        return f"{namespace}:{user_id}:{content_type}"
 
-    def _shown_key(self, user_id: str, content_type: str) -> str:
-        return f"pool:shown:{user_id}:{content_type}"
+    def _pool_key(self, user_id: str, content_type: str,
+                  fingerprint: Optional[str] = None) -> str:
+        return self._scoped_key('pool:vectors', user_id, content_type,
+                                fingerprint or self.fingerprint)
 
-    def _cursor_key(self, user_id: str, content_type: str) -> str:
-        return f"pool:cursor:{user_id}:{content_type}"
+    def _shown_key(self, user_id: str, content_type: str,
+                   fingerprint: Optional[str] = None) -> str:
+        return self._scoped_key('pool:shown', user_id, content_type,
+                                fingerprint or self.fingerprint)
+
+    def _cursor_key(self, user_id: str, content_type: str,
+                    fingerprint: Optional[str] = None) -> str:
+        return self._scoped_key('pool:cursor', user_id, content_type,
+                                fingerprint or self.fingerprint)
 
     # --------------------------------------------------------- pool vectors
 
-    def _load_pool(self, user_id: str, content_type: str) -> List[Dict]:
+    def _load_pool(self, user_id: str, content_type: str,
+                   fingerprint: Optional[str] = None) -> List[Dict]:
         """Load pool entries from Redis. Returns [] on any failure."""
         try:
-            raw = self.redis_client.get(self._pool_key(user_id, content_type))
+            raw = self.redis_client.get(self._pool_key(user_id, content_type, fingerprint))
             if raw:
                 data = json.loads(raw)
                 return data.get("entries", [])
@@ -52,11 +69,13 @@ class CandidatePoolCache:
             logger.debug(f"Pool load failed for user {user_id} [{content_type}]: {e}")
         return []
 
-    def _save_pool(self, user_id: str, content_type: str, entries: List[Dict]) -> bool:
+    def _save_pool(self, user_id: str, content_type: str, entries: List[Dict],
+                   fingerprint: Optional[str] = None) -> bool:
         """Persist pool entries to Redis. Returns False on failure."""
         try:
             payload = json.dumps({"entries": entries, "saved_at": time.time()})
-            self.redis_client.setex(self._pool_key(user_id, content_type), self.pool_ttl, payload)
+            key = self._pool_key(user_id, content_type, fingerprint)
+            self.redis_client.setex(key, self.pool_ttl, payload)
             return True
         except Exception as e:
             logger.debug(f"Pool save failed for user {user_id} [{content_type}]: {e}")
@@ -64,21 +83,24 @@ class CandidatePoolCache:
 
     # ------------------------------------------------------- shown IDs
 
-    def _load_shown(self, user_id: str, content_type: str) -> Set[int]:
+    def _load_shown(self, user_id: str, content_type: str,
+                    fingerprint: Optional[str] = None) -> Set[int]:
         """Load shown post IDs from Redis. Returns empty set on failure."""
         try:
-            raw = self.redis_client.get(self._shown_key(user_id, content_type))
+            raw = self.redis_client.get(self._shown_key(user_id, content_type, fingerprint))
             if raw:
                 return set(json.loads(raw))
         except Exception as e:
             logger.debug(f"Shown IDs load failed for user {user_id} [{content_type}]: {e}")
         return set()
 
-    def _save_shown(self, user_id: str, content_type: str, shown_ids: Set[int]) -> bool:
+    def _save_shown(self, user_id: str, content_type: str, shown_ids: Set[int],
+                    fingerprint: Optional[str] = None) -> bool:
         """Persist shown post IDs to Redis. Returns False on failure."""
         try:
             payload = json.dumps(list(shown_ids))
-            self.redis_client.setex(self._shown_key(user_id, content_type), self.pool_ttl, payload)
+            key = self._shown_key(user_id, content_type, fingerprint)
+            self.redis_client.setex(key, self.pool_ttl, payload)
             return True
         except Exception as e:
             logger.debug(f"Shown IDs save failed for user {user_id} [{content_type}]: {e}")
@@ -87,7 +109,8 @@ class CandidatePoolCache:
     # --------------------------------------------------------- public API
 
     def insert_candidates(self, user_id: str, content_type: str,
-                          new_vectors: Dict[int, np.ndarray]) -> int:
+                          new_vectors: Dict[int, np.ndarray],
+                          fingerprint: Optional[str] = None) -> int:
         """
         Insert freshly fetched candidates into the pool.
 
@@ -97,10 +120,10 @@ class CandidatePoolCache:
         Returns the pool size after insertion (0 on Redis failure).
         """
         if not new_vectors:
-            return self.get_pool_size(user_id, content_type)
+            return self.get_pool_size(user_id, content_type, fingerprint)
 
         try:
-            entries = self._load_pool(user_id, content_type)
+            entries = self._load_pool(user_id, content_type, fingerprint)
             existing_ids = {e["post_id"] for e in entries}
 
             for post_id, vector in new_vectors.items():
@@ -115,7 +138,7 @@ class CandidatePoolCache:
             if len(entries) > self.pool_cap:
                 entries = entries[-self.pool_cap:]
 
-            self._save_pool(user_id, content_type, entries)
+            self._save_pool(user_id, content_type, entries, fingerprint)
             size = len(entries)
             logger.debug(f"Pool insert: user {user_id} [{content_type}] → {size} entries "
                          f"({len(new_vectors)} new candidates offered)")
@@ -125,7 +148,8 @@ class CandidatePoolCache:
             logger.warning(f"Pool insert failed (non-fatal) for user {user_id}: {e}")
             return 0
 
-    def pull_candidates(self, user_id: str, content_type: str) -> Dict[int, np.ndarray]:
+    def pull_candidates(self, user_id: str, content_type: str,
+                        fingerprint: Optional[str] = None) -> Dict[int, np.ndarray]:
         """
         Return pooled candidates, excluding already-shown post IDs.
 
@@ -133,8 +157,8 @@ class CandidatePoolCache:
         Returns empty dict if pool is empty or Redis is unavailable.
         """
         try:
-            pool_key  = self._pool_key(user_id, content_type)
-            shown_key = self._shown_key(user_id, content_type)
+            pool_key  = self._pool_key(user_id, content_type, fingerprint)
+            shown_key = self._shown_key(user_id, content_type, fingerprint)
             raw_pool, raw_shown = self.redis_client.mget([pool_key, shown_key])
 
             if not raw_pool:
@@ -156,7 +180,8 @@ class CandidatePoolCache:
             logger.warning(f"Pool pull failed (non-fatal) for user {user_id}: {e}")
             return {}
 
-    def remove_candidates(self, user_id: str, content_type: str, post_ids: List[int]) -> int:
+    def remove_candidates(self, user_id: str, content_type: str, post_ids: List[int],
+                          fingerprint: Optional[str] = None) -> int:
         """
         Permanently drop dismissed posts from this user's pool.
 
@@ -169,21 +194,22 @@ class CandidatePoolCache:
             return 0
         try:
             dismissed = {int(pid) for pid in post_ids}
-            entries = self._load_pool(user_id, content_type)
+            entries = self._load_pool(user_id, content_type, fingerprint)
             if not entries:
                 return 0
             kept = [e for e in entries if int(e["post_id"]) not in dismissed]
             removed = len(entries) - len(kept)
             if removed:
-                self._save_pool(user_id, content_type, kept)
-                self.mark_shown(user_id, content_type, list(dismissed))
+                self._save_pool(user_id, content_type, kept, fingerprint)
+                self.mark_shown(user_id, content_type, list(dismissed), fingerprint)
                 logger.debug(f"Pool purge: user {user_id} [{content_type}] removed {removed} dismissed posts")
             return removed
         except Exception as e:
             logger.warning(f"remove_candidates failed (non-fatal) for user {user_id}: {e}")
             return 0
 
-    def mark_shown(self, user_id: str, content_type: str, post_ids: List[int]) -> None:
+    def mark_shown(self, user_id: str, content_type: str, post_ids: List[int],
+                   fingerprint: Optional[str] = None) -> None:
         """
         Record post IDs that were surfaced in a recommendation response.
         These will be excluded from future pool pulls for this user.
@@ -191,27 +217,30 @@ class CandidatePoolCache:
         if not post_ids:
             return
         try:
-            shown_ids = self._load_shown(user_id, content_type)
+            shown_ids = self._load_shown(user_id, content_type, fingerprint)
             shown_ids.update(post_ids)
-            self._save_shown(user_id, content_type, shown_ids)
+            self._save_shown(user_id, content_type, shown_ids, fingerprint)
             logger.debug(f"Marked {len(post_ids)} posts shown for user {user_id} [{content_type}]. "
                          f"Total shown: {len(shown_ids)}")
         except Exception as e:
             logger.warning(f"mark_shown failed (non-fatal) for user {user_id}: {e}")
 
     def save_cursor(self, user_id: str, content_type: str,
-                    cursor: Optional[str], high_quality_cursor: Optional[str]) -> None:
+                    cursor: Optional[str], high_quality_cursor: Optional[str],
+                    fingerprint: Optional[str] = None) -> None:
         """Persist cursor state to Redis so it survives service restarts."""
         try:
             payload = json.dumps({"cursor": cursor, "highQualityCursor": high_quality_cursor})
-            self.redis_client.setex(self._cursor_key(user_id, content_type), self.pool_ttl, payload)
+            key = self._cursor_key(user_id, content_type, fingerprint)
+            self.redis_client.setex(key, self.pool_ttl, payload)
         except Exception as e:
             logger.debug(f"Cursor save failed for user {user_id} [{content_type}]: {e}")
 
-    def load_cursor(self, user_id: str, content_type: str) -> Dict:
+    def load_cursor(self, user_id: str, content_type: str,
+                    fingerprint: Optional[str] = None) -> Dict:
         """Load persisted cursor state from Redis. Returns empty dict if not found."""
         try:
-            raw = self.redis_client.get(self._cursor_key(user_id, content_type))
+            raw = self.redis_client.get(self._cursor_key(user_id, content_type, fingerprint))
             if raw:
                 return json.loads(raw)
         except Exception as e:
@@ -219,14 +248,15 @@ class CandidatePoolCache:
         return {"cursor": None, "highQualityCursor": None}
 
     def filter_shown(self, user_id: str, content_type: str,
-                     candidates: Dict[int, np.ndarray]) -> Dict[int, np.ndarray]:
+                     candidates: Dict[int, np.ndarray],
+                     fingerprint: Optional[str] = None) -> Dict[int, np.ndarray]:
         """
         Return only candidates whose post IDs are not in the shown set.
         Used to strip already-recommended posts from a fresh API fetch before scoring.
         """
         if not candidates:
             return candidates
-        shown_ids = self._load_shown(user_id, content_type)
+        shown_ids = self._load_shown(user_id, content_type, fingerprint)
         if not shown_ids:
             return candidates
         filtered = {pid: vec for pid, vec in candidates.items() if pid not in shown_ids}
@@ -236,19 +266,38 @@ class CandidatePoolCache:
                          f"for user {user_id} [{content_type}]")
         return filtered
 
-    def get_pool_size(self, user_id: str, content_type: str) -> int:
+    def get_pool_size(self, user_id: str, content_type: str,
+                      fingerprint: Optional[str] = None) -> int:
         """Return number of entries currently in the pool. Returns 0 on failure."""
         try:
-            entries = self._load_pool(user_id, content_type)
+            entries = self._load_pool(user_id, content_type, fingerprint)
             return len(entries)
         except Exception:
             return 0
 
     def invalidate(self, user_id: str, content_type: str) -> None:
         """Delete pool, shown-IDs, and cursor keys for a user (e.g. after cursor reset)."""
-        for key_fn in (self._pool_key, self._shown_key, self._cursor_key):
+        for namespace in ('pool:vectors', 'pool:shown', 'pool:cursor'):
+            pattern = f"{namespace}:{user_id}:{content_type}*"
             try:
-                self.redis_client.delete(key_fn(user_id, content_type))
+                keys = self.redis_client.keys(pattern)
+                if keys:
+                    self.redis_client.delete(*keys)
             except Exception:
                 pass
         logger.debug(f"Pool invalidated for user {user_id} [{content_type}]")
+
+    def invalidate_user(self, user_id: str) -> List[str]:
+        """Delete every fingerprint-scoped pool key for a user and return what was removed."""
+        deleted_keys = []
+        for namespace in ('pool:vectors', 'pool:shown', 'pool:cursor'):
+            pattern = f"{namespace}:{user_id}:*"
+            try:
+                keys = sorted(self.redis_client.keys(pattern))
+                if keys:
+                    self.redis_client.delete(*keys)
+                    deleted_keys.extend(keys)
+            except Exception as e:
+                logger.warning(f"Pool invalidation failed for {pattern}: {e}")
+        logger.debug(f"Pool invalidated for user {user_id} ({len(deleted_keys)} keys)")
+        return deleted_keys

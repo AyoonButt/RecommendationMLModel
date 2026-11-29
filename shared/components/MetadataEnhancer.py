@@ -26,8 +26,12 @@ from typing import List, Dict, Any, Optional, Tuple
 # Shared executor for parallel metadata prefetch calls
 _meta_executor = ThreadPoolExecutor(max_workers=4)
 
-from EligibilityFilter import EligibilityFilter, create_eligibility_filter
-from DiversityEnforcer import DiversityEnforcer, create_diversity_enforcer
+try:
+    from EligibilityFilter import EligibilityFilter, create_eligibility_filter
+    from DiversityEnforcer import DiversityEnforcer, create_diversity_enforcer
+except ModuleNotFoundError:
+    from .EligibilityFilter import EligibilityFilter, create_eligibility_filter
+    from .DiversityEnforcer import DiversityEnforcer, create_diversity_enforcer
 def _get_post_genre_names(post_meta: Dict) -> set:
     """Get genre names from post metadata (replaces text classification)."""
     return set(post_meta.get('genres', []))
@@ -94,7 +98,7 @@ def _post_rating_age(post_meta: Dict) -> Optional[int]:
     raw = _first_value(post_meta, 'contentRatingAge', 'content_rating_age')
     if raw is not None:
         try:
-            return int(raw)
+            return int(str(raw).strip())
         except (TypeError, ValueError):
             pass
     rating = _first_value(post_meta, 'contentRating', 'content_rating')
@@ -160,10 +164,15 @@ def _preference_hard_reject(post_meta: Dict, preferences: Optional[Dict]) -> boo
         # when the original language is unknown; subtitles/dubs do not count.
         return not selected or post_language != selected
 
-    content_age = _post_rating_age(post_meta)
     max_age = preferences.get('contentRatingAge', 99)
-    if content_age is not None and max_age < 99 and content_age > max_age:
-        return True
+    try:
+        max_age = int(max_age)
+    except (TypeError, ValueError):
+        max_age = 99
+    if max_age < 99:
+        content_age = _post_rating_age(post_meta)
+        if content_age is None or content_age > max_age:
+            return True
 
     subscriptions = set(preferences.get('subscriptions') or [])
     providers = _post_provider_ids(post_meta)
@@ -541,9 +550,21 @@ class MetadataEnhancer:
             headers['X-Service-Role'] = 'SERVICE'
         return headers
 
+    def filter_hard_rejected(self, post_ids, preferences: Optional[Dict]) -> set:
+        """Return post IDs whose live metadata hard-rejects the request preferences."""
+        if not preferences:
+            return set()
+        rejected = set()
+        for post_id in post_ids:
+            post_metadata = self._get_cached_metadata(f"post:{post_id}")
+            if post_metadata and _preference_hard_reject(post_metadata, preferences):
+                rejected.add(post_id)
+        return rejected
+
     def enhance_scores(self, user_id: str, post_ids: List[int], base_scores: np.ndarray,
                        candidates: List[Dict] = None, content_type: str = "posts",
-                       preferences: Optional[Dict] = None) -> np.ndarray:
+                       preferences: Optional[Dict] = None,
+                       skip_hard_filters: bool = False) -> np.ndarray:
         """
         TMDB ToS Compliant score enhancement.
 
@@ -573,6 +594,7 @@ class MetadataEnhancer:
         """
         try:
             enhanced_scores = base_scores.copy()
+            hard_filtered = np.zeros(len(post_ids), dtype=bool)
 
             # Batch prefetch all metadata in parallel (post meta, velocity, user meta are independent)
             future_post_meta = _meta_executor.submit(self._prefetch_post_metadata, post_ids)
@@ -614,14 +636,16 @@ class MetadataEnhancer:
                 post_metadata = self._get_cached_metadata(f"post:{post_id}")
 
                 # Step 0: Explicit onboarding hard rules from the request contract.
-                if post_metadata and _preference_hard_reject(post_metadata, preferences):
+                if post_metadata and not skip_hard_filters and _preference_hard_reject(post_metadata, preferences):
                     enhanced_scores[i] = -1.0
+                    hard_filtered[i] = True
                     continue
 
                 # Step 1: Eligibility filter (boolean - TMDB data)
                 if post_metadata and effective_user_metadata:
-                    if not self.eligibility_filter.check_eligibility(post_metadata, effective_user_metadata):
+                    if not skip_hard_filters and not self.eligibility_filter.check_eligibility(post_metadata, effective_user_metadata):
                         enhanced_scores[i] = -1.0  # Hard filter — rank below all non-filtered
+                        hard_filtered[i] = True
                         continue
 
                     # Step 2: Behavioral genre soft filter (penalize but don't reject)
@@ -698,6 +722,8 @@ class MetadataEnhancer:
 
             # Keep raw-cosine range
             enhanced_scores = np.clip(enhanced_scores, -1.0, 1.0)
+            if hard_filtered.any():
+                enhanced_scores[hard_filtered] = 0.0
 
             return enhanced_scores
 
@@ -1247,6 +1273,12 @@ class MetadataEnhancer:
             metadata['voteAverage'] = metadata['voteaverage']
         if 'releasedate' in metadata and 'releaseDate' not in metadata:
             metadata['releaseDate'] = metadata['releasedate']
+        if 'contentrating' in metadata and 'contentRating' not in metadata:
+            metadata['contentRating'] = metadata['contentrating']
+        if 'content_rating' in metadata and 'contentRating' not in metadata:
+            metadata['contentRating'] = metadata['content_rating']
+        if 'contentratingage' in metadata and 'contentRatingAge' not in metadata:
+            metadata['contentRatingAge'] = metadata['contentratingage']
 
         return metadata
 
@@ -1483,6 +1515,19 @@ class MetadataEnhancer:
                 "note": "TMDB boosts removed for ToS compliance"
             }
         }
+
+    def invalidate_metadata(self, key: str) -> bool:
+        """Remove one metadata entry from memory and Redis without flushing all metadata."""
+        removed = False
+        if key in self.memory_cache:
+            del self.memory_cache[key]
+            removed = True
+        if self.redis_client:
+            try:
+                removed = bool(self.redis_client.delete(f"metadata:{key}")) or removed
+            except Exception as e:
+                logger.warning(f"Error deleting metadata cache for {key}: {e}")
+        return removed
 
     def clear_cache(self):
         """Clear all cached metadata."""

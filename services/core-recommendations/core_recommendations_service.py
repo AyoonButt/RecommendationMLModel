@@ -5,11 +5,13 @@ Pure ML recommendations using vector similarity scoring with inter-service commu
 Port: 5000
 """
 
+import json
 import logging
 import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
 from typing import List, Dict, Any, Optional
 import numpy as np
 import redis
@@ -23,7 +25,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), '../../shared/components
 from VectorScorer import compute_scores
 from MockRedis import MockRedis
 from CandidatePoolCache import CandidatePoolCache
-from PreferenceNormalizer import normalize_preferences
+from PreferenceNormalizer import normalize_preferences, compute_preference_fingerprint
 from SocialContextProcessor import (
     blend_user_vector,
     select_social_candidates,
@@ -78,6 +80,65 @@ def _error_response(message: str) -> Dict:
         "explanations": [],
         "totalCount": 0
     }
+
+
+class RecommendationTelemetry:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.events = []
+
+    def record(self, event: Dict[str, Any]) -> None:
+        with self.lock:
+            self.events.append(event)
+            if len(self.events) > 500:
+                del self.events[:-500]
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            events = list(self.events)
+        by_strategy = {}
+        fallbacks = {}
+        zero_score = 0
+        shortfall = 0
+        empty = 0
+        for event in events:
+            strategy = event.get("rankingStrategy", "unknown")
+            by_strategy[strategy] = by_strategy.get(strategy, 0) + 1
+            fallback = event.get("fallback")
+            if fallback:
+                fallbacks[fallback] = fallbacks.get(fallback, 0) + 1
+            if event.get("zeroScoreInTopN"):
+                zero_score += 1
+            if event.get("supplyShortfall"):
+                shortfall += 1
+            if event.get("engineEmpty"):
+                empty += 1
+        return {
+            "totalRequests": len(events),
+            "byStrategy": by_strategy,
+            "fallbacks": fallbacks,
+            "zeroScoreRequests": zero_score,
+            "supplyShortfallRequests": shortfall,
+            "emptyRequests": empty,
+            "recent": events[-10:],
+        }
+
+
+def require_service_role(func):
+    """Require a service JWT and SERVICE role for internal Flask endpoints."""
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        token = get_token_or_fallback() if get_token_or_fallback else os.environ.get('SERVICE_AUTH_TOKEN', '')
+        if not token and extract_jwt_token:
+            token = extract_jwt_token()
+        if not token:
+            return jsonify({"error": "Authentication required"}), 401
+        role = request.headers.get('X-Service-Role', '') if request is not None else ''
+        if str(role).upper() != 'SERVICE':
+            return jsonify({"error": "Service role required"}), 403
+        return func(*args, **kwargs)
+    return wrapper
+
 
 class ServiceClient:
     """HTTP client for inter-service communication"""
@@ -193,11 +254,21 @@ class ServiceClient:
 
 class CoreRecommendationsService:
     """Core ML recommendation service without social dependencies"""
-    
+
+    FEEDBACK_SUMMARY_TTL = 30 * 24 * 3600
+    ML_PROMOTE_POSITIVES = 10
+    ML_PROMOTE_GENRES = 5
+    ML_MIN_NONZERO_DIMS = 8
+    ML_DEMOTE_POSITIVES = 8
+    ML_DEMOTE_GENRES = 4
+    ML_STAGE_HOLD_SECONDS = 300
+    ML_STREAK_SECONDS = 30
+
     def __init__(self):
         """Initialize the core recommendations service"""
         self.cursor_tracker = {}
         self._cursor_lock = threading.RLock()
+        self.telemetry = RecommendationTelemetry()
         self.current_jwt_token = None
         load_dotenv()
 
@@ -272,6 +343,9 @@ class CoreRecommendationsService:
         self.user_vector_key_prefix = "user_vector:"
         self.post_vector_key_prefix = "post_vector:"
         self.vector_cache_ttl = 3600  # 1 hour
+        self.zero_vector_cache_ttl = int(os.environ.get('ZERO_VECTOR_CACHE_TTL', 60))
+
+        self._pool_fingerprints = {}
 
         # Candidate pool cache
         self.pool_enabled = os.environ.get('POOL_ENABLED', 'true').lower() == 'true'
@@ -478,6 +552,178 @@ class CoreRecommendationsService:
                 if hasattr(self.metadata_enhancer, 'set_jwt_token'):
                     self.metadata_enhancer.set_jwt_token(fallback_token)
 
+    def _feedback_summary_key(self, user_id: Any) -> str:
+        return f"feedback_summary:{user_id}"
+
+    def _feedback_stage_key(self, user_id: Any) -> str:
+        return f"feedback_stage:{user_id}"
+
+    def _load_json_key(self, key: str) -> Dict[str, Any]:
+        try:
+            raw = self.redis_client.get(key)
+            if not raw:
+                return {}
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            value = json.loads(raw)
+            return value if isinstance(value, dict) else {}
+        except Exception as e:
+            logger.warning(f"Could not read JSON cache key {key}: {e}")
+            return {}
+
+    def _save_json_key(self, key: str, value: Dict[str, Any], ttl: int = FEEDBACK_SUMMARY_TTL) -> None:
+        try:
+            self.redis_client.setex(key, ttl, json.dumps(value, separators=(",", ":")))
+        except Exception as e:
+            logger.warning(f"Could not write JSON cache key {key}: {e}")
+
+    def get_feedback_summary(self, user_id: Any) -> Dict[str, Any]:
+        defaults = normalize_preferences({})
+        summary = self._load_json_key(self._feedback_summary_key(user_id))
+        normalized = normalize_preferences(summary)
+        for key in (
+            "likedTmdbKeys", "dislikedTmdbKeys", "feedbackVersion",
+            "positiveCount", "genreCount", "feedbackUpdatedAt",
+        ):
+            value = summary.get(key, defaults.get(key))
+            if key in ("likedTmdbKeys", "dislikedTmdbKeys", "feedbackVersion", "positiveCount", "genreCount"):
+                value = normalized[key]
+            normalized[key] = value
+        return normalized
+
+    def store_feedback_summary(self, user_id: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
+        incoming = normalize_preferences(payload or {})
+        existing = self.get_feedback_summary(user_id)
+        incoming_version = int(incoming.get("feedbackVersion") or 0)
+        existing_version = int(existing.get("feedbackVersion") or 0)
+        if incoming_version < existing_version:
+            logger.info(f"Ignoring stale feedback summary for user {user_id}: {incoming_version} < {existing_version}")
+            return existing
+
+        updated_at = str((payload or {}).get("feedbackUpdatedAt") or "").strip()
+        if not updated_at:
+            updated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        summary = {
+            "likedTmdbKeys": incoming["likedTmdbKeys"],
+            "dislikedTmdbKeys": incoming["dislikedTmdbKeys"],
+            "feedbackVersion": incoming_version,
+            "feedbackUpdatedAt": updated_at,
+            "positiveCount": incoming["positiveCount"],
+            "genreCount": incoming["genreCount"],
+        }
+        self._save_json_key(self._feedback_summary_key(user_id), summary)
+        logger.info(
+            f"Stored feedback summary for user {user_id}: version={incoming_version} "
+            f"positives={summary['positiveCount']} genres={summary['genreCount']}"
+        )
+        return summary
+
+    def _feedback_for_stage(self, user_id: Any, preferences: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        request_feedback = normalize_preferences(preferences or {})
+        if (int(request_feedback.get("feedbackVersion") or 0) > 0
+                and (request_feedback["positiveCount"] > 0
+                     or request_feedback["likedTmdbKeys"]
+                     or request_feedback["dislikedTmdbKeys"])):
+            request_feedback["feedbackSource"] = "request"
+            return request_feedback
+
+        summary = self.get_feedback_summary(user_id)
+        if (int(summary.get("feedbackVersion") or 0) > 0
+                or summary["positiveCount"] > 0
+                or summary["likedTmdbKeys"]):
+            summary["feedbackSource"] = "summary"
+            return summary
+        return None
+
+    def _update_stage_state(self, user_id: Any, passed: bool, reasons: List[str],
+                            feedback: Optional[Dict[str, Any]]) -> str:
+        key = self._feedback_stage_key(user_id)
+        state = self._load_json_key(key)
+        current = state.get("strategy") if state.get("strategy") in ("ml", "hybrid") else "hybrid"
+        now = time.time()
+        feedback_version = int((feedback or {}).get("feedbackVersion") or 0)
+
+        if passed and current == "hybrid":
+            passed_at = float(state.get("passedAt") or 0)
+            if passed_at and now - passed_at >= self.ML_STREAK_SECONDS:
+                current = "ml"
+                state.update({
+                    "strategy": "ml",
+                    "lastChangedAt": now,
+                    "passedAt": 0,
+                    "failStreak": 0,
+                })
+            else:
+                state["passedAt"] = passed_at or now
+        elif not passed:
+            if current == "ml":
+                fail_streak = int(state.get("failStreak") or 0) + 1
+                if (fail_streak >= 2
+                        and now - float(state.get("lastChangedAt") or 0) >= self.ML_STAGE_HOLD_SECONDS):
+                    current = "hybrid"
+                    state.update({
+                        "strategy": "hybrid",
+                        "lastChangedAt": now,
+                        "failStreak": 0,
+                        "passedAt": 0,
+                    })
+                else:
+                    state["failStreak"] = fail_streak
+            else:
+                state.update({"passedAt": 0, "failStreak": 0})
+
+        state.update({
+            "feedbackVersion": max(feedback_version, int(state.get("feedbackVersion") or 0)),
+            "lastReasons": reasons,
+            "lastCheckedAt": now,
+        })
+        self._save_json_key(key, state)
+        return current
+
+    def _stage_gate(self, user_id: str, preferences: Dict[str, Any]) -> Dict[str, Any]:
+        metadata = self.metadata_enhancer._get_cached_metadata(f"user:{user_id}") or {}
+        inner = metadata.get("more_info", metadata) if isinstance(metadata, dict) else {}
+        feedback = self._feedback_for_stage(user_id, preferences)
+
+        if feedback:
+            positives = int(feedback.get("positiveCount") or 0)
+            genre_count = max(
+                int(feedback.get("genreCount") or 0),
+                len(preferences.get("genreIds") or []),
+            )
+        else:
+            positives = int(inner.get("likeCount", 0) or 0) + int(inner.get("saveCount", 0) or 0)
+            genre_weights = inner.get("interestWeights") or {}
+            learned_genres = sum(
+                1 for value in genre_weights.values()
+                if isinstance(value, (int, float)) and value > 0.2
+            )
+            genre_count = max(learned_genres, len(preferences.get("genreIds") or []))
+
+        user_vector = self._get_user_vector(user_id)
+        nonzero_dims = int(np.count_nonzero(np.abs(user_vector) > 1e-4)) if user_vector is not None else 0
+
+        reasons = []
+        if not feedback and not inner:
+            reasons.append("metadata_missing")
+        if positives < self.ML_PROMOTE_POSITIVES:
+            reasons.append("positives_lt_10")
+        if genre_count < self.ML_PROMOTE_GENRES:
+            reasons.append("genres_lt_5")
+        if nonzero_dims < self.ML_MIN_NONZERO_DIMS:
+            reasons.append("vector_degenerate")
+        passed = not reasons
+        strategy = self._update_stage_state(user_id, passed, reasons, feedback)
+        return {
+            "strategy": strategy,
+            "passed": passed and strategy == "ml",
+            "reasons": reasons,
+            "positives": positives,
+            "genres": genre_count,
+            "nonZeroDims": nonzero_dims,
+            "feedbackSource": (feedback or {}).get("feedbackSource", "metadata"),
+        }
+
     def get_recommendations(self, request_data: Dict[str, Any], jwt_token: str = None) -> Dict[str, Any]:
         """
         Process a recommendation request and return recommended posts
@@ -505,12 +751,15 @@ class CoreRecommendationsService:
             limit = request_data.get("limit", 20)
             include_explanations = request_data.get("includeExplanations", True)
             preferences = normalize_preferences(request_data.get("preferences"))
+            ranking_strategy = str(request_data.get("rankingStrategy") or "").lower()
+            preview_alignment = bool(request_data.get("previewAlignment", False))
 
             logger.info(f"Processing recommendation request for user {user_id}, "
                        f"content type: {content_type}, "
                        f"language preference: {preferences['contentLanguagePreference']}")
 
             # Get base recommendations
+            stage_gate = None
             if content_type == "trailers":
                 result = self.get_trailer_recommendations(
                     user_id=user_id, limit=limit, jwt_token=jwt_token,
@@ -518,11 +767,39 @@ class CoreRecommendationsService:
                     preferences=preferences
                 )
             else:
-                result = self.get_post_recommendations(
-                    user_id=user_id, limit=limit, jwt_token=jwt_token,
-                    include_explanations=include_explanations,
-                    preferences=preferences
-                )
+                if ranking_strategy in ("hybrid", "preview") or preview_alignment:
+                    effective_strategy = "hybrid"
+                elif ranking_strategy == "ml":
+                    effective_strategy = "ml"
+                else:
+                    stage_gate = self._stage_gate(user_id, preferences)
+                    effective_strategy = stage_gate["strategy"]
+                if effective_strategy == "hybrid":
+                    result = self.get_hybrid_recommendations(
+                        user_id=user_id, limit=limit, jwt_token=jwt_token,
+                        include_explanations=include_explanations,
+                        raw_preferences=request_data.get("preferences")
+                    )
+                else:
+                    result = self.get_post_recommendations(
+                        user_id=user_id, limit=limit, jwt_token=jwt_token,
+                        include_explanations=include_explanations,
+                        preferences=preferences
+                    )
+                if stage_gate:
+                    result["stageGate"] = stage_gate
+
+            scores = [float(s) for s in result.get("scores", [])[:max(int(limit), 1)]]
+            self.telemetry.record({
+                "userId": user_id,
+                "contentType": content_type,
+                "rankingStrategy": result.get("rankingStrategy", effective_strategy if content_type != "trailers" else "trailers"),
+                "fallback": result.get("fallback"),
+                "returned": len(result.get("postIds", [])),
+                "zeroScoreInTopN": any(s == 0.0 for s in scores),
+                "supplyShortfall": bool(result.get("supplyShortfall")),
+                "engineEmpty": len(result.get("postIds", [])) == 0,
+            })
 
             # Add metadata to response
             result["contentType"] = content_type
@@ -531,6 +808,143 @@ class CoreRecommendationsService:
         except Exception as e:
             logger.error(f"Error processing recommendation request: {str(e)}", exc_info=True)
             return _error_response(f"Error processing recommendation request: {str(e)}")
+
+    def _fetch_preview_candidates(self, user_id: str, raw_preferences: Optional[Dict[str, Any]],
+                                  per_type_limit: int) -> Dict[str, Any]:
+        """Fetch preview-eligible candidates (movie + tv) from the Spring
+        preview-equivalent endpoint and merge them into a single candidate set.
+        Guarantees the same eligibility + ordering as the onboarding preview."""
+        merged_vectors: Dict[int, np.ndarray] = {}
+        merged_candidates: List[Dict[str, Any]] = []
+        body = raw_preferences or {}
+        auth_token = self.current_jwt_token or os.environ.get('SERVICE_AUTH_TOKEN', '')
+        headers = {'X-Service-Role': 'SERVICE'}
+        if auth_token:
+            headers['Authorization'] = f'Bearer {auth_token}'
+
+        for media_type in ("movie", "tv"):
+            url = f"{self.api_base_url}/api/internal/ml/users/{user_id}/preview-candidates"
+            params = {"mediaType": media_type, "limit": per_type_limit}
+            try:
+                response = requests.post(url, params=params, json=body, headers=headers, timeout=(10, 60))
+            except Exception as fetch_err:
+                logger.warning(f"Preview-candidate fetch failed for {media_type} (non-fatal): {fetch_err}")
+                continue
+            if response.status_code != 200:
+                logger.warning(f"Preview-candidate endpoint returned {response.status_code} for {media_type}")
+                continue
+            data = response.json()
+            for post_id_str, vector_list in (data.get("vectors") or {}).items():
+                try:
+                    merged_vectors[int(post_id_str)] = np.array(vector_list, dtype=np.float32)
+                except (ValueError, TypeError):
+                    continue
+            candidate_result = data.get("candidateResult") or {}
+            for c in candidate_result.get("candidates", []):
+                if isinstance(c, dict) and c.get("postId") is not None:
+                    c.setdefault("metadata", {})
+                    if isinstance(c["metadata"], dict):
+                        c["metadata"].setdefault("sourceDetails", {})
+                    merged_candidates.append(c)
+
+        return {
+            "vectors": merged_vectors,
+            "candidates": merged_candidates,
+            "hasMore": False,
+            "nextCursor": None,
+            "nextHighQualityCursor": None,
+            "distribution": {"previewEquivalentCount": len(merged_vectors),
+                             "totalRequested": per_type_limit * 2},
+        }
+
+    def get_hybrid_recommendations(self, user_id: str, limit: int = 20,
+                                   jwt_token: str = None, include_explanations: bool = True,
+                                   raw_preferences: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Hybrid (preview-constrained) ranking: rerank the preview-eligible pool
+        with cosine + metadata, using preview rank as a deterministic tie-break.
+        No diversity/social reshuffling; hard-rejected candidates are dropped."""
+        try:
+            self._update_jwt_token(jwt_token)
+            start_time = time.time()
+            logger.info(f"=== HYBRID RECOMMENDATIONS REQUEST for user {user_id} ===")
+
+            user_vector = self._get_user_vector(user_id)
+            if user_vector is None:
+                logger.warning(f"No user vector for {user_id}; hybrid will rank by preview order")
+                user_vector = np.zeros(64, dtype=np.float32)
+
+            preferences = normalize_preferences(raw_preferences)
+            per_type_limit = min(500, max(limit * 4, 50))
+            candidate_data = self._fetch_preview_candidates(user_id, raw_preferences, per_type_limit)
+            if len(candidate_data["vectors"]) < limit * 4 and per_type_limit < 500:
+                candidate_data = self._fetch_preview_candidates(user_id, raw_preferences, 500)
+
+            candidate_depth = len(candidate_data["vectors"])
+            if candidate_depth == 0:
+                result = self.get_post_recommendations(
+                    user_id=user_id, limit=limit, jwt_token=jwt_token,
+                    include_explanations=include_explanations, preferences=preferences
+                )
+                result["rankingStrategy"] = "hybrid"
+                result["fallback"] = "ml-vector-fallback"
+                result["supplyShortfall"] = True
+                result["candidateDepth"] = 0
+                result["eligibleDepth"] = 0
+                return result
+
+            scoring_result = self._score_candidates(
+                user_id=user_id, user_vector=user_vector, candidate_data=candidate_data,
+                content_type="posts", preferences=preferences, hybrid=True
+            )
+            top_results = list(scoring_result["scored_posts"][:limit])
+            eligible_depth = len(scoring_result["scored_posts"])
+            fallback = None
+            if len(top_results) < limit:
+                fallback_result = self.get_post_recommendations(
+                    user_id=user_id, limit=limit, jwt_token=jwt_token,
+                    include_explanations=False, preferences=preferences
+                )
+                existing = {pid for pid, _ in top_results}
+                for pid, score in zip(fallback_result.get("postIds", []), fallback_result.get("scores", [])):
+                    pid = int(pid)
+                    if pid not in existing and len(top_results) < limit:
+                        top_results.append((pid, float(score)))
+                        existing.add(pid)
+                fallback = "ml-vector-topup"
+
+            final_post_ids = [int(post_id) for post_id, _ in top_results]
+            final_scores = [float(score) for _, score in top_results]
+
+            explanations = []
+            if include_explanations and final_post_ids:
+                explanations = self._generate_explanations(
+                    user_id=user_id, post_ids=final_post_ids,
+                    base_scores=scoring_result["base_scores"],
+                    enhanced_scores=scoring_result["enhanced_scores"],
+                    rl_actions=scoring_result.get("rl_actions", []), content_type="posts"
+                )
+
+            processing_time = time.time() - start_time
+            logger.info(f"=== HYBRID RECOMMENDATIONS COMPLETE for user {user_id}: "
+                        f"{len(final_post_ids)} posts in {processing_time:.3f}s ===")
+            return {
+                "postIds": final_post_ids,
+                "scores": final_scores,
+                "explanations": explanations,
+                "totalCount": len(final_post_ids),
+                "processingTime": processing_time,
+                "rankingStrategy": "hybrid",
+                "fallback": fallback,
+                "supplyShortfall": len(final_post_ids) < limit,
+                "candidateDepth": candidate_depth,
+                "eligibleDepth": eligible_depth,
+                "hasMore": False,
+                "nextCursor": None,
+                "distribution": candidate_data["distribution"],
+            }
+        except Exception as e:
+            logger.error(f"Error getting hybrid recommendations: {str(e)}", exc_info=True)
+            return _error_response(f"Error getting hybrid recommendations: {str(e)}")
 
     def get_post_recommendations(self, user_id: str, limit: int = 20,
                                   jwt_token: str = None, include_explanations: bool = True,
@@ -544,13 +958,9 @@ class CoreRecommendationsService:
             logger.info(f"=== POST RECOMMENDATIONS REQUEST for user {user_id} ===")
             logger.info(f"Request params - limit: {limit}, include_explanations: {include_explanations}")
 
-            # Fetch user vector and pool candidates in parallel (they are independent)
-            logger.info(f"Fetching user vector and pool candidates in parallel for user {user_id}...")
             fetch_limit = limit * 2  # Get more candidates for better selection
+            logger.info(f"Fetching user vector for user {user_id}...")
             future_user_vec = _executor.submit(self._get_user_vector, user_id)
-            future_pool = _executor.submit(
-                self.pool_cache.pull_candidates, user_id, "posts"
-            ) if self.pool_enabled else None
             future_social = _executor.submit(
                 self._fetch_social_context, user_id, "POSTS"
             ) if self.social_context_enabled else None
@@ -560,6 +970,15 @@ class CoreRecommendationsService:
                 logger.error(f"Failed to retrieve user vector for user {user_id} - aborting request")
                 return _error_response(f"Could not retrieve vector for user {user_id}")
             logger.info(f"User vector retrieved successfully. Shape: {user_vector.shape}")
+
+            preferences = normalize_preferences(preferences)
+            fingerprint = compute_preference_fingerprint(preferences, user_vector)
+            logger.info(f"Pool fingerprint for user {user_id} [posts]: {fingerprint}")
+            with self._cursor_lock:
+                self._pool_fingerprints[str(user_id)] = fingerprint
+            future_pool = _executor.submit(
+                self.pool_cache.pull_candidates, user_id, "posts", fingerprint
+            ) if self.pool_enabled else None
 
             social_context = None
             if future_social is not None:
@@ -577,7 +996,7 @@ class CoreRecommendationsService:
                             f"weight={social_meta['blendWeight']}, friends={social_meta['friendCount']}")
 
             # Get cursors — Redis-persisted state survives restarts; fall back to in-memory
-            persisted = self.pool_cache.load_cursor(user_id, "posts")
+            persisted = self.pool_cache.load_cursor(user_id, "posts", fingerprint)
             with self._cursor_lock:
                 mem = self.cursor_tracker.get(user_id, {}).get("posts", {})
             cursor = mem.get("cursor") or persisted.get("cursor")
@@ -592,6 +1011,14 @@ class CoreRecommendationsService:
                 except Exception as pool_err:
                     logger.warning(f"Pool pull failed (non-fatal): {pool_err}")
 
+            if pool_vectors and preferences:
+                rejected = self.metadata_enhancer.filter_hard_rejected(pool_vectors.keys(), preferences)
+                if rejected:
+                    for post_id in rejected:
+                        pool_vectors.pop(post_id, None)
+                    logger.info(f"Filtered {len(rejected)} hard-rejected pooled post candidates "
+                                f"for user {user_id}")
+
             # Always fetch fresh candidates from the API so interaction data (e.g. new
             # likes) is re-validated on every request — the pool alone can go stale for
             # up to its TTL and must never be served without this check. Paginates for
@@ -603,7 +1030,8 @@ class CoreRecommendationsService:
                 content_type="POSTS",
                 cursor=cursor,
                 high_quality_cursor=high_quality_cursor,
-                pool_content_type="posts"
+                pool_content_type="posts",
+                fingerprint=fingerprint
             )
             fresh_vectors = candidate_data["vectors"]
             # Merge pool candidates into fresh fetch (fresh wins on collision)
@@ -614,7 +1042,7 @@ class CoreRecommendationsService:
                 logger.info(f"Merged {len(pool_vectors)} pool + {len(fresh_vectors)} fresh = {len(merged)} total candidates")
 
             social_post_ids = self._inject_social_candidates(
-                user_id, candidate_data, social_context, "posts", fetch_limit
+                user_id, candidate_data, social_context, "posts", fetch_limit, fingerprint
             )
 
             candidate_count = len(candidate_data.get("vectors", {}))
@@ -653,7 +1081,7 @@ class CoreRecommendationsService:
 
             # Mark recommended posts as shown (fire-and-forget — doesn't affect response)
             if self.pool_enabled and final_post_ids:
-                _executor.submit(self.pool_cache.mark_shown, user_id, "posts", final_post_ids)
+                _executor.submit(self.pool_cache.mark_shown, user_id, "posts", final_post_ids, fingerprint)
 
             social_candidate_map = {}
             if social_post_ids and social_context:
@@ -721,13 +1149,9 @@ class CoreRecommendationsService:
             logger.info(f"=== TRAILER RECOMMENDATIONS REQUEST for user {user_id} ===")
             logger.info(f"Request params - limit: {limit}, include_explanations: {include_explanations}")
 
-            # Fetch user vector and pool candidates in parallel (they are independent)
-            logger.info(f"Fetching user vector and pool candidates in parallel for user {user_id}...")
             fetch_limit = limit * 2
+            logger.info(f"Fetching user vector for user {user_id}...")
             future_user_vec = _executor.submit(self._get_user_vector, user_id)
-            future_pool = _executor.submit(
-                self.pool_cache.pull_candidates, user_id, "trailers"
-            ) if self.pool_enabled else None
             future_social = _executor.submit(
                 self._fetch_social_context, user_id, "TRAILERS"
             ) if self.social_context_enabled else None
@@ -737,6 +1161,15 @@ class CoreRecommendationsService:
                 logger.error(f"Failed to retrieve user vector for user {user_id} - aborting request")
                 return _error_response(f"Could not retrieve vector for user {user_id}")
             logger.info(f"User vector retrieved successfully. Shape: {user_vector.shape}")
+
+            preferences = normalize_preferences(preferences)
+            fingerprint = compute_preference_fingerprint(preferences, user_vector)
+            logger.info(f"Pool fingerprint for user {user_id} [trailers]: {fingerprint}")
+            with self._cursor_lock:
+                self._pool_fingerprints[str(user_id)] = fingerprint
+            future_pool = _executor.submit(
+                self.pool_cache.pull_candidates, user_id, "trailers", fingerprint
+            ) if self.pool_enabled else None
 
             social_context = None
             if future_social is not None:
@@ -754,7 +1187,7 @@ class CoreRecommendationsService:
                             f"weight={social_meta['blendWeight']}, friends={social_meta['friendCount']}")
 
             # Get cursors — Redis-persisted state survives restarts; fall back to in-memory
-            persisted = self.pool_cache.load_cursor(user_id, "trailers")
+            persisted = self.pool_cache.load_cursor(user_id, "trailers", fingerprint)
             with self._cursor_lock:
                 mem = self.cursor_tracker.get(user_id, {}).get("trailers", {})
             cursor = mem.get("cursor") or persisted.get("cursor")
@@ -769,6 +1202,14 @@ class CoreRecommendationsService:
                 except Exception as pool_err:
                     logger.warning(f"Pool pull failed (non-fatal): {pool_err}")
 
+            if pool_vectors and preferences:
+                rejected = self.metadata_enhancer.filter_hard_rejected(pool_vectors.keys(), preferences)
+                if rejected:
+                    for post_id in rejected:
+                        pool_vectors.pop(post_id, None)
+                    logger.info(f"Filtered {len(rejected)} hard-rejected pooled trailer candidates "
+                                f"for user {user_id}")
+
             # Always fetch fresh candidates from the API so interaction data (e.g. new
             # likes) is re-validated on every request — the pool alone can go stale for
             # up to its TTL and must never be served without this check.
@@ -779,7 +1220,8 @@ class CoreRecommendationsService:
                 content_type="TRAILERS",
                 cursor=cursor,
                 high_quality_cursor=high_quality_cursor,
-                pool_content_type="trailers"
+                pool_content_type="trailers",
+                fingerprint=fingerprint
             )
             fresh_vectors = candidate_data["vectors"]
             # Merge pool candidates into fresh fetch (fresh wins on collision)
@@ -790,7 +1232,7 @@ class CoreRecommendationsService:
                 logger.info(f"Merged {len(pool_vectors)} pool + {len(fresh_vectors)} fresh = {len(merged)} total trailer candidates")
 
             social_post_ids = self._inject_social_candidates(
-                user_id, candidate_data, social_context, "trailers", fetch_limit
+                user_id, candidate_data, social_context, "trailers", fetch_limit, fingerprint
             )
 
             candidate_count = len(candidate_data.get("vectors", {}))
@@ -829,7 +1271,7 @@ class CoreRecommendationsService:
 
             # Mark recommended trailers as shown (fire-and-forget — doesn't affect response)
             if self.pool_enabled and final_post_ids:
-                _executor.submit(self.pool_cache.mark_shown, user_id, "trailers", final_post_ids)
+                _executor.submit(self.pool_cache.mark_shown, user_id, "trailers", final_post_ids, fingerprint)
 
             social_candidate_map = {}
             if social_post_ids and social_context:
@@ -886,7 +1328,8 @@ class CoreRecommendationsService:
             return _error_response(f"Error getting trailer recommendations: {str(e)}")
 
     def _fetch_candidate_vectors(self, user_id: str, limit: int, content_type: str = "POSTS",
-                                 cursor: str = None, high_quality_cursor: str = None) -> Dict[str, Any]:
+                                 cursor: str = None, high_quality_cursor: str = None,
+                                 fingerprint: Optional[str] = None) -> Dict[str, Any]:
         """Fetch candidate vectors from the Spring API endpoint"""
         try:
             logger.info(f"Fetching candidates for user {user_id} with content_type: {content_type}")
@@ -998,7 +1441,7 @@ class CoreRecommendationsService:
                     }
                 self.pool_cache.save_cursor(
                     user_id, content_type.lower(),
-                    result["nextCursor"], result["nextHighQualityCursor"]
+                    result["nextCursor"], result["nextHighQualityCursor"], fingerprint
                 )
 
                 # Insert fresh candidates into the pool cache
@@ -1007,7 +1450,8 @@ class CoreRecommendationsService:
                         pool_size = self.pool_cache.insert_candidates(
                             user_id=user_id,
                             content_type=content_type.lower(),
-                            new_vectors=converted_vectors
+                            new_vectors=converted_vectors,
+                            fingerprint=fingerprint
                         )
                         logger.info(f"Pool cache updated: {pool_size} total entries for user {user_id} [{content_type.lower()}]")
                     except Exception as pool_err:
@@ -1090,7 +1534,8 @@ class CoreRecommendationsService:
 
     def _fetch_fresh_candidates(self, user_id: str, fetch_limit: int, content_type: str,
                                 cursor: Optional[str], high_quality_cursor: Optional[str],
-                                pool_content_type: str, max_extra_fetches: int = 2) -> Dict[str, Any]:
+                                pool_content_type: str, fingerprint: Optional[str] = None,
+                                max_extra_fetches: int = 2) -> Dict[str, Any]:
         """
         Fetch candidates from the API, filtering out already-shown posts. If
         filtering leaves too few fresh candidates and the API has more to offer
@@ -1113,9 +1558,10 @@ class CoreRecommendationsService:
         """
         candidate_data = self._fetch_candidate_vectors(
             user_id=user_id, limit=fetch_limit, content_type=content_type,
-            cursor=cursor, high_quality_cursor=high_quality_cursor
+            cursor=cursor, high_quality_cursor=high_quality_cursor,
+            fingerprint=fingerprint
         )
-        fresh_vectors = self.pool_cache.filter_shown(user_id, pool_content_type, candidate_data["vectors"])
+        fresh_vectors = self.pool_cache.filter_shown(user_id, pool_content_type, candidate_data["vectors"], fingerprint)
         filtered_count = len(candidate_data["vectors"]) - len(fresh_vectors)
         if filtered_count:
             logger.info(f"Filtered {filtered_count} already-shown {pool_content_type} from fresh API fetch")
@@ -1131,9 +1577,10 @@ class CoreRecommendationsService:
             next_batch = self._fetch_candidate_vectors(
                 user_id=user_id, limit=fetch_limit, content_type=content_type,
                 cursor=candidate_data.get("nextCursor"),
-                high_quality_cursor=candidate_data.get("nextHighQualityCursor")
+                high_quality_cursor=candidate_data.get("nextHighQualityCursor"),
+                fingerprint=fingerprint
             )
-            next_fresh = self.pool_cache.filter_shown(user_id, pool_content_type, next_batch["vectors"])
+            next_fresh = self.pool_cache.filter_shown(user_id, pool_content_type, next_batch["vectors"], fingerprint)
             merged_vectors = dict(candidate_data["vectors"])
             merged_vectors.update(next_fresh)
             # Carry forward pagination state from the latest fetch; accumulate vectors
@@ -1181,7 +1628,8 @@ class CoreRecommendationsService:
 
     def _inject_social_candidates(self, user_id: str, candidate_data: Dict[str, Any],
                                   social_context: Optional[Dict[str, Any]],
-                                  pool_content_type: str, fetch_limit: int) -> set:
+                                  pool_content_type: str, fetch_limit: int,
+                                  fingerprint: Optional[str] = None) -> set:
         """Merge friend-engaged posts into the candidate pool before scoring.
 
         Injected IDs are shown-filtered here because _fetch_fresh_candidates
@@ -1198,7 +1646,7 @@ class CoreRecommendationsService:
         max_additions = max(1, int(fetch_limit * self.social_candidate_ratio))
         shown_filter = None
         if self.pool_enabled:
-            shown_filter = lambda vecs: self.pool_cache.filter_shown(user_id, pool_content_type, vecs)
+            shown_filter = lambda vecs: self.pool_cache.filter_shown(user_id, pool_content_type, vecs, fingerprint)
 
         additions, meta_entries = select_social_candidates(
             social_context, existing_vectors, shown_filter, max_additions, expected_dim
@@ -1215,6 +1663,10 @@ class CoreRecommendationsService:
                     f"[{pool_content_type}] (cap={max_additions})")
         return set(additions.keys())
 
+    def _log_user_vector(self, user_id: str, source: str, vector: np.ndarray) -> None:
+        logger.info(f"User vector for user {user_id}: source={source}, "
+                    f"norm={float(np.linalg.norm(vector)):.6f}, shape={vector.shape}")
+
     def _get_user_vector(self, user_id: str) -> Optional[np.ndarray]:
         """Get user vector from Redis or API"""
         logger.debug(f"Fetching user vector for user {user_id}")
@@ -1225,7 +1677,7 @@ class CoreRecommendationsService:
             cached_vector = self.redis_client.get(redis_key)
             if cached_vector:
                 vector = np.frombuffer(cached_vector, dtype=np.float32)
-                logger.debug(f"User vector cache hit for user {user_id}. Vector shape: {vector.shape}")
+                self._log_user_vector(user_id, 'redis', vector)
                 return vector
             logger.debug(f"User vector cache miss for user {user_id}")
         except Exception as redis_err:
@@ -1247,12 +1699,14 @@ class CoreRecommendationsService:
             if response.status_code == 200:
                 vector_data = response.json()
                 vector = np.array(vector_data, dtype=np.float32)
-                logger.info(f"Successfully fetched user vector from API for user {user_id}. Shape: {vector.shape}")
+                self._log_user_vector(user_id, 'api', vector)
 
-                # Cache in Redis
+                vector_norm = float(np.linalg.norm(vector))
+                cache_ttl = self.vector_cache_ttl if vector_norm > 1e-6 else getattr(
+                    self, 'zero_vector_cache_ttl', 60)
                 try:
-                    self.redis_client.setex(redis_key, self.vector_cache_ttl, vector.tobytes())
-                    logger.debug(f"Cached user vector for user {user_id} with TTL {self.vector_cache_ttl}s")
+                    self.redis_client.setex(redis_key, cache_ttl, vector.tobytes())
+                    logger.debug(f"Cached user vector for user {user_id} with TTL {cache_ttl}s")
                 except Exception as cache_err:
                     logger.warning(f"Failed to cache user vector for user {user_id}: {cache_err}")
                 return vector
@@ -1292,12 +1746,12 @@ class CoreRecommendationsService:
         logger.warning(f"Using default (zero) vector for user {user_id} - API fetch failed")
         feature_dim = int(os.environ.get('USER_FEATURE_DIM', '64'))
         default_vector = np.zeros(feature_dim, dtype=np.float32)
-        logger.info(f"Generated default vector with dimension {feature_dim} for user {user_id}")
+        self._log_user_vector(user_id, 'default', default_vector)
 
-        # Cache default vector
+        zero_ttl = getattr(self, 'zero_vector_cache_ttl', 60)
         try:
-            self.redis_client.setex(redis_key, self.vector_cache_ttl, default_vector.tobytes())
-            logger.debug(f"Cached default vector for user {user_id}")
+            self.redis_client.setex(redis_key, zero_ttl, default_vector.tobytes())
+            logger.debug(f"Cached default vector for user {user_id} with short TTL {zero_ttl}s")
         except Exception as cache_err:
             logger.warning(f"Failed to cache default vector for user {user_id}: {cache_err}")
         return default_vector
@@ -1305,7 +1759,8 @@ class CoreRecommendationsService:
     def _score_candidates(self, user_id: str, user_vector: np.ndarray,
                           candidate_data: Dict[str, Any], content_type: str,
                           preferences: Optional[Dict[str, Any]] = None,
-                          social_post_ids: Optional[set] = None) -> Dict[str, Any]:
+                          social_post_ids: Optional[set] = None,
+                          hybrid: bool = False) -> Dict[str, Any]:
         """
         Score candidate posts using the vector similarity scoring with metadata enhancement.
 
@@ -1377,7 +1832,8 @@ class CoreRecommendationsService:
                 base_scores=base_scores_array[0],
                 candidates=candidates,
                 content_type=content_type,
-                preferences=preferences
+                preferences=preferences,
+                skip_hard_filters=hybrid
             )
             logger.info(f"Metadata enhancement complete. Enhanced score range: [{enhanced_scores.min():.4f}, {enhanced_scores.max():.4f}]")
             logger.info(f"Mean enhanced score: {enhanced_scores.mean():.4f}, Std: {enhanced_scores.std():.4f}")
@@ -1396,6 +1852,25 @@ class CoreRecommendationsService:
                 logger.debug(f"Filtered post IDs: {result['filtered_posts'][:10]}{'...' if filtered_count > 10 else ''}")
             else:
                 logger.info(f"Eligibility filtering: All {len(post_ids)} candidates passed")
+
+            if hybrid:
+                score_by_id = {pid: float(enhanced_scores[i]) for i, pid in enumerate(post_ids)}
+                preview_rank = {}
+                for c in candidates:
+                    if isinstance(c, dict) and c.get("postId") is not None:
+                        sd = (c.get("metadata") or {}).get("sourceDetails") or {}
+                        try:
+                            preview_rank[int(c["postId"])] = int(sd.get("previewRank", 1000000))
+                        except (TypeError, ValueError):
+                            preview_rank[int(c["postId"])] = 1000000
+                filtered_set = set(result["filtered_posts"])
+                kept = [pid for pid in post_ids if pid not in filtered_set and score_by_id[pid] > 0.0]
+                kept.sort(key=lambda pid: (-score_by_id[pid], preview_rank.get(pid, 1000000), -pid))
+                result["scored_posts"] = [(pid, score_by_id[pid]) for pid in kept]
+                result["diversity_applied"] = False
+                logger.info(f"Hybrid deterministic ordering: {len(kept)} candidates "
+                            f"(dropped {len(post_ids) - len(kept)} hard-rejected/zero-score)")
+                return result
 
             # Get RL actions if available
             if hasattr(self.metadata_enhancer, 'rl_manager'):
@@ -1444,6 +1919,10 @@ class CoreRecommendationsService:
                 result["scored_posts"] = scored_posts
                 logger.info(f"Diversity reranking not applied - using score-sorted order for {len(scored_posts)} candidates")
 
+            if result["filtered_posts"]:
+                filtered_set = set(result["filtered_posts"])
+                result["scored_posts"] = [(pid, sc) for pid, sc in result["scored_posts"] if pid not in filtered_set]
+
             # Log final scoring summary
             remaining_candidates = len(result["scored_posts"])
             logger.info(f"=== CANDIDATE SCORING COMPLETE for user {user_id} ===")
@@ -1462,14 +1941,11 @@ class CoreRecommendationsService:
             logger.error(f"=== CANDIDATE SCORING FAILED for user {user_id} ===")
             logger.error(f"Error scoring candidates: {e}", exc_info=True)
             logger.error(f"Failure context - Content type: {content_type}, Candidate count: {len(candidate_data.get('vectors', {}))}")
-            # Fallback to deterministic zero scores
+            # Fallback: return empty rather than zero-scored candidates so hard
+            # rejects / scoring failures never leak into recommendations.
             post_ids = list(candidate_data["vectors"].keys())
-            logger.warning(f"Fallback: Assigning zero scores to {len(post_ids)} candidates after scoring failure")
-            for post_id in post_ids:
-                result["base_scores"][post_id] = 0.0
-                result["enhanced_scores"][post_id] = 0.0
-            result["scored_posts"] = [(pid, result["enhanced_scores"][pid]) for pid in post_ids]
-            logger.info(f"Fallback scoring complete: {len(result['scored_posts'])} candidates scored with zero values")
+            logger.warning(f"Fallback: returning empty result for {len(post_ids)} candidates after scoring failure")
+            result["scored_posts"] = []
             return result
 
     def _generate_explanations(self, user_id: str, post_ids: List[int],
@@ -1567,6 +2043,9 @@ class CoreRecommendationsService:
                 for pid in post_ids
             ]
 
+    def _current_pool_fingerprint(self, user_id: str) -> Optional[str]:
+        return getattr(self, '_pool_fingerprints', {}).get(str(user_id))
+
     def process_title_tracking_status(self, request_data: Dict[str, Any]) -> Dict[str, Any]:
         """
         Handle Spring's title-tracking status event.
@@ -1595,8 +2074,9 @@ class CoreRecommendationsService:
         if status == 'watched' and self.pool_enabled:
             # Reuse the not_interested purge: it removes from pool:vectors:* AND
             # pool:shown:*, which also blocks stale in-flight re-offers.
+            fingerprint = self._current_pool_fingerprint(user_id)
             for content_type in ('posts', 'trailers'):
-                self.pool_cache.remove_candidates(str(user_id), content_type, [int(post_id)])
+                self.pool_cache.remove_candidates(str(user_id), content_type, [int(post_id)], fingerprint)
 
         if hasattr(self.metadata_enhancer, 'process_tracking_status_feedback'):
             self.metadata_enhancer.process_tracking_status_feedback(
@@ -1654,13 +2134,17 @@ class CoreRecommendationsService:
                 # Purge the dismissed post so it cannot resurface many requests
                 # later, even if mark_shown raced with this request.
                 if self.pool_enabled:
+                    fingerprint = self._current_pool_fingerprint(user_id)
                     for content_type in ('posts', 'trailers'):
-                        self.pool_cache.remove_candidates(str(user_id), content_type, [int(post_id)])
+                        self.pool_cache.remove_candidates(str(user_id), content_type, [int(post_id)], fingerprint)
 
             # Avoidance signals are ranking inputs, not RL-learning inputs. Apply
             # them through the base enhancer even when RL is unavailable so the
             # dismissal HTTP response is a truthful ack for the next page.
-            signals_applied = interaction_type in ('not_interested', 'not_interested_undo')
+            signals_applied = interaction_type in (
+                'not_interested', 'not_interested_undo', 'like', 'save',
+                'watchlist_add', 'title_tracking_status'
+            )
             if signals_applied and not hasattr(self.metadata_enhancer, 'process_user_interaction'):
                 self.metadata_enhancer.process_not_interested_feedback(
                     str(user_id), int(post_id), increment=(interaction_type == 'not_interested')
@@ -1702,6 +2186,42 @@ class CoreRecommendationsService:
         except Exception as e:
             logger.error(f"Error processing user interaction: {e}", exc_info=True)
             return {"error": f"Error processing interaction: {str(e)}"}
+
+    def invalidate_user_cache(self, user_id: str, post_id: Optional[Any] = None) -> List[str]:
+        """Delete the user's vector/pool keys and targeted metadata for this feedback event."""
+        user_id = str(user_id)
+        deleted_keys = []
+        vector_key = f"{self.user_vector_key_prefix}{user_id}"
+        try:
+            if self.redis_client.keys(vector_key):
+                self.redis_client.delete(vector_key)
+                deleted_keys.append(vector_key)
+        except Exception as e:
+            logger.warning(f"User vector invalidation failed for {vector_key}: {e}")
+
+        try:
+            deleted_keys.extend(self.pool_cache.invalidate_user(user_id))
+        except Exception as e:
+            logger.warning(f"Pool invalidation failed for user {user_id}: {e}")
+
+        metadata_enhancer = getattr(self, 'metadata_enhancer', None)
+        if metadata_enhancer is not None and hasattr(metadata_enhancer, 'invalidate_metadata'):
+            for metadata_key in [f"user:{user_id}"] + ([f"post:{post_id}"] if post_id else []):
+                try:
+                    if metadata_enhancer.invalidate_metadata(metadata_key):
+                        deleted_keys.append(f"metadata:{metadata_key}")
+                except Exception as e:
+                    logger.warning(f"Targeted metadata invalidation failed for {metadata_key}: {e}")
+
+        cursor_tracker = getattr(self, 'cursor_tracker', None)
+        if cursor_tracker is not None:
+            cursor_tracker.pop(user_id, None)
+        fingerprints = getattr(self, '_pool_fingerprints', None)
+        if fingerprints is not None:
+            fingerprints.pop(user_id, None)
+
+        logger.info(f"Invalidated {len(deleted_keys)} cache keys for user {user_id}")
+        return deleted_keys
 
     def get_service_stats(self) -> Dict[str, Any]:
         """Get service statistics including RL stats"""
@@ -1809,6 +2329,14 @@ def health_check():
             "error": str(e)
         }), 500
 
+@app.route('/health/recommendations', methods=['GET'])
+def recommendation_health_check():
+    return jsonify({
+        "status": "healthy",
+        "service": "core-recommendations",
+        "recommendations": core_service.telemetry.snapshot()
+    })
+
 @app.route('/recommendations', methods=['POST'])
 def get_recommendations():
     """API endpoint for getting recommendations"""
@@ -1907,6 +2435,48 @@ def process_interaction():
         logger.error(f"Error in interaction endpoint: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
 
+
+@app.route('/api/internal/ml/users/<user_id>/cache/invalidate', methods=['POST'])
+@require_service_role
+def invalidate_user_cache(user_id):
+    """Invalidate a user's vector, targeted metadata, and preference-scoped pool caches."""
+    try:
+        args = getattr(request, "args", None)
+        post_id = (args.get("postId") if args else None) or (request.get_json(silent=True) or {}).get("postId")
+        deleted_keys = core_service.invalidate_user_cache(user_id, post_id=post_id)
+        return jsonify({
+            "success": True,
+            "userId": user_id,
+            "deletedKeys": deleted_keys,
+        })
+    except Exception as e:
+        logger.error(f"Error invalidating cache for user {user_id}: {e}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/api/internal/ml/users/<user_id>/feedback/summary', methods=['GET', 'POST'])
+@require_service_role
+def feedback_summary(user_id):
+    """Read or replace the explicit feedback summary used by the stage gate."""
+    try:
+        if request.method == 'POST':
+            payload = request.get_json(silent=True) or {}
+            summary = core_service.store_feedback_summary(user_id, payload)
+            return jsonify({
+                "success": True,
+                "userId": user_id,
+                "feedbackSummary": summary,
+            })
+
+        return jsonify({
+            "success": True,
+            "userId": user_id,
+            "feedbackSummary": core_service.get_feedback_summary(user_id),
+        })
+    except Exception as e:
+        logger.error(f"Error handling feedback summary for user {user_id}: {e}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
 @app.route('/stats', methods=['GET'])
 def get_stats():
     """API endpoint for getting service statistics"""
@@ -1998,7 +2568,8 @@ def root():
             "post_recommendations": "/recommendations/posts",
             "trailer_recommendations": "/recommendations/trailers",
             "interactions": "/interactions (RL feedback)",
-            "stats": "/stats"
+            "stats": "/stats",
+            "cache_invalidate": "/api/internal/ml/users/{userId}/cache/invalidate"
         },
         "features": {
             "vector_cosine_scoring": "User-Post embedding similarity scoring",

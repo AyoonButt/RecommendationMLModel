@@ -8,8 +8,12 @@ unrestricted default; only ONLY_SELECTED ever becomes a hard original-language
 constraint, and genre/vibe signals remain soft ranking signals.
 """
 
+import hashlib
+import json
 from datetime import date
 from typing import Any, Dict, List, Optional
+
+import numpy as np
 
 ANY = "ANY"
 PREFER_SELECTED = "PREFER_SELECTED"
@@ -73,6 +77,36 @@ def _positive_ids(value: Any) -> List[int]:
     return result
 
 
+def _feedback_keys(value: Any) -> List[str]:
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    result: List[str] = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        key = item.strip().lower()
+        parts = key.split(":", 1)
+        if len(parts) != 2 or parts[1] not in ("movie", "tv"):
+            continue
+        try:
+            tmdb_id = int(parts[0])
+        except (TypeError, ValueError):
+            continue
+        if tmdb_id <= 0:
+            continue
+        canonical = f"{tmdb_id}:{parts[1]}"
+        if canonical not in seen:
+            seen.add(canonical)
+            result.append(canonical)
+    return sorted(result)[:200]
+
+
+def _nonnegative_int(value: Any, *, default: int = 0, high: int = 10000) -> int:
+    parsed = _int(value, low=0, high=high, default=default)
+    return parsed if parsed is not None else default
+
+
 def _first(raw: Dict[str, Any], *keys: str) -> Any:
     for key in keys:
         if key in raw:
@@ -115,7 +149,48 @@ def normalize_preferences(raw: Any) -> Dict[str, Any]:
             default=99,
         ),
         "excludedTmdbIds": _positive_ids(_first(data, "excludedTmdbIds", "excluded_tmdb_ids")),
+        "likedTmdbKeys": _feedback_keys(_first(data, "likedTmdbKeys", "liked_tmdb_keys")),
+        "dislikedTmdbKeys": _feedback_keys(_first(data, "dislikedTmdbKeys", "disliked_tmdb_keys")),
+        "feedbackVersion": _nonnegative_int(
+            _first(data, "feedbackVersion", "feedback_version"), high=2**63 - 1
+        ),
+        "positiveCount": _nonnegative_int(_first(data, "positiveCount", "positive_count")),
+        "genreCount": _nonnegative_int(_first(data, "genreCount", "genre_count")),
     }
+
+
+_FINGERPRINT_FIELDS = (
+    'contentRatingAge', 'language', 'region', 'contentLanguagePreference',
+    'genreIds', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds',
+    'subscriptions', 'oldestDate', 'recentDate', 'minMovie', 'maxMovie', 'minTV', 'maxTV',
+    'likedTmdbKeys', 'dislikedTmdbKeys', 'feedbackVersion', 'positiveCount', 'genreCount',
+)
+
+_FINGERPRINT_ID_FIELDS = (
+    'genreIds', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds', 'subscriptions',
+    'likedTmdbKeys', 'dislikedTmdbKeys',
+)
+
+
+def compute_preference_fingerprint(preferences: Any,
+                                   user_vector: Optional[np.ndarray] = None) -> str:
+    """Deterministic cache key fragment for normalized preferences and a user vector."""
+    normalized = normalize_preferences(preferences)
+    payload = {key: normalized.get(key) for key in _FINGERPRINT_FIELDS}
+    for key in _FINGERPRINT_ID_FIELDS:
+        payload[key] = sorted(payload[key] or [])
+
+    vector_norm = 0.0
+    vector_hash = ''
+    if user_vector is not None:
+        vector = np.asarray(user_vector, dtype=np.float32)
+        vector_norm = float(np.linalg.norm(vector))
+        vector_hash = hashlib.sha256(np.round(vector, 4).tobytes()).hexdigest()[:12]
+    payload['vectorNorm'] = round(vector_norm, 4)
+    payload['vectorHash'] = vector_hash
+
+    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:16]
 
 
 def unrestricted_preferences() -> Dict[str, Any]:
