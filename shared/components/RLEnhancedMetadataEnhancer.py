@@ -73,20 +73,26 @@ class RLEnhancedMetadataEnhancer(MetadataEnhancer):
 
     def enhance_scores(self, user_id: str, post_ids: List[int], base_scores: np.ndarray,
                        candidates: List[Dict] = None, content_type: str = "posts",
-                       preferences: Optional[Dict[str, Any]] = None) -> np.ndarray:
+                       preferences: Optional[Dict[str, Any]] = None,
+                       skip_hard_filters: bool = False) -> np.ndarray:
         """
         TMDB ToS Compliant RL enhancement.
 
         Enhancement pipeline:
         1. Apply compliant base enhancement (eligibility filter + behavioral boost)
         2. RL adjusts ranking order for exploration (NOT boost factors)
+
+        ``skip_hard_filters`` is forwarded to the base enhancer: the hybrid
+        preview path already applied eligibility server-side, so it must not be
+        re-applied here (and the base signature accepts the flag).
         """
         user_id_int = int(user_id)
         self.rl_stats['rl_requests'] += 1
 
         # Step 1: Apply compliant base enhancement
         enhanced_scores = super().enhance_scores(
-            user_id, post_ids, base_scores, candidates, content_type, preferences
+            user_id, post_ids, base_scores, candidates, content_type, preferences,
+            skip_hard_filters=skip_hard_filters
         )
 
         # Step 2: Prepare candidate posts for RL processing
