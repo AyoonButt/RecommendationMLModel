@@ -67,6 +67,22 @@ logger = logging.getLogger("core-recommendations-service")
 # Shared executor for parallel I/O (user vector + candidate fetch, mark_shown fire-and-forget)
 _executor = ThreadPoolExecutor(max_workers=8)
 
+# Lightweight process-local counters. Scraped via GET /metrics; reset on restart.
+_START_TIME = time.time()
+_metrics_lock = threading.Lock()
+_metrics: Dict[str, int] = {
+    "hybrid_pool_empty_total": 0,
+    "hybrid_scoring_error_total": 0,
+    "cursor_reset_total": 0,
+    "candidate_fetch_total": 0,
+}
+
+
+def _incr_metric(name: str, amount: int = 1) -> None:
+    with _metrics_lock:
+        _metrics[name] = _metrics.get(name, 0) + amount
+
+
 # Initialize Flask app
 app = Flask(__name__)
 
@@ -78,7 +94,9 @@ def _error_response(message: str) -> Dict:
         "postIds": [],
         "scores": [],
         "explanations": [],
-        "totalCount": 0
+        "totalCount": 0,
+        "degraded": True,
+        "supplyShortfall": True,
     }
 
 
@@ -809,60 +827,12 @@ class CoreRecommendationsService:
             logger.error(f"Error processing recommendation request: {str(e)}", exc_info=True)
             return _error_response(f"Error processing recommendation request: {str(e)}")
 
-    def _fetch_preview_candidates(self, user_id: str, raw_preferences: Optional[Dict[str, Any]],
-                                  per_type_limit: int) -> Dict[str, Any]:
-        """Fetch preview-eligible candidates (movie + tv) from the Spring
-        preview-equivalent endpoint and merge them into a single candidate set.
-        Guarantees the same eligibility + ordering as the onboarding preview."""
-        merged_vectors: Dict[int, np.ndarray] = {}
-        merged_candidates: List[Dict[str, Any]] = []
-        body = raw_preferences or {}
-        auth_token = self.current_jwt_token or os.environ.get('SERVICE_AUTH_TOKEN', '')
-        headers = {'X-Service-Role': 'SERVICE'}
-        if auth_token:
-            headers['Authorization'] = f'Bearer {auth_token}'
-
-        for media_type in ("movie", "tv"):
-            url = f"{self.api_base_url}/api/internal/ml/users/{user_id}/preview-candidates"
-            params = {"mediaType": media_type, "limit": per_type_limit}
-            try:
-                response = requests.post(url, params=params, json=body, headers=headers, timeout=(10, 60))
-            except Exception as fetch_err:
-                logger.warning(f"Preview-candidate fetch failed for {media_type} (non-fatal): {fetch_err}")
-                continue
-            if response.status_code != 200:
-                logger.warning(f"Preview-candidate endpoint returned {response.status_code} for {media_type}")
-                continue
-            data = response.json()
-            for post_id_str, vector_list in (data.get("vectors") or {}).items():
-                try:
-                    merged_vectors[int(post_id_str)] = np.array(vector_list, dtype=np.float32)
-                except (ValueError, TypeError):
-                    continue
-            candidate_result = data.get("candidateResult") or {}
-            for c in candidate_result.get("candidates", []):
-                if isinstance(c, dict) and c.get("postId") is not None:
-                    c.setdefault("metadata", {})
-                    if isinstance(c["metadata"], dict):
-                        c["metadata"].setdefault("sourceDetails", {})
-                    merged_candidates.append(c)
-
-        return {
-            "vectors": merged_vectors,
-            "candidates": merged_candidates,
-            "hasMore": False,
-            "nextCursor": None,
-            "nextHighQualityCursor": None,
-            "distribution": {"previewEquivalentCount": len(merged_vectors),
-                             "totalRequested": per_type_limit * 2},
-        }
-
     def get_hybrid_recommendations(self, user_id: str, limit: int = 20,
                                    jwt_token: str = None, include_explanations: bool = True,
                                    raw_preferences: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Hybrid (preview-constrained) ranking: rerank the preview-eligible pool
-        with cosine + metadata, using preview rank as a deterministic tie-break.
-        No diversity/social reshuffling; hard-rejected candidates are dropped."""
+        """Hybrid (preview-constrained) ranking. Uses the same cursor/seen/
+        pagination pipeline as the ALL pool, but fetches only preview-eligible
+        candidates (pool_mode=PREVIEW). Ranking reuses _score_candidates."""
         try:
             self._update_jwt_token(jwt_token)
             start_time = time.time()
@@ -870,27 +840,76 @@ class CoreRecommendationsService:
 
             user_vector = self._get_user_vector(user_id)
             if user_vector is None:
-                logger.warning(f"No user vector for {user_id}; hybrid will rank by preview order")
+                logger.warning(f"No user vector for {user_id}; hybrid will rank the preview pool by metadata")
                 user_vector = np.zeros(64, dtype=np.float32)
 
             preferences = normalize_preferences(raw_preferences)
-            per_type_limit = min(500, max(limit * 4, 50))
-            candidate_data = self._fetch_preview_candidates(user_id, raw_preferences, per_type_limit)
-            if len(candidate_data["vectors"]) < limit * 4 and per_type_limit < 500:
-                candidate_data = self._fetch_preview_candidates(user_id, raw_preferences, 500)
+            fetch_limit = max(limit * 2, 50)
+            fingerprint = compute_preference_fingerprint(preferences, user_vector)
+            pool_key = "posts-preview"
+            with self._cursor_lock:
+                self._pool_fingerprints[str(user_id)] = fingerprint
+                mem = self.cursor_tracker.get(user_id, {}).get(pool_key, {})
+            persisted = self.pool_cache.load_cursor(user_id, pool_key, fingerprint)
+            cursor = mem.get("cursor") or persisted.get("cursor")
 
-            candidate_depth = len(candidate_data["vectors"])
-            if candidate_depth == 0:
-                result = self.get_post_recommendations(
-                    user_id=user_id, limit=limit, jwt_token=jwt_token,
-                    include_explanations=include_explanations, preferences=preferences
+            # Same cursor/seen/pagination pipeline as the ALL pool; only the
+            # eligibility constraint differs (pool_mode=PREVIEW).
+            candidate_data = self._fetch_fresh_candidates(
+                user_id=user_id,
+                fetch_limit=fetch_limit,
+                content_type="POSTS",
+                cursor=cursor,
+                high_quality_cursor=None,
+                pool_content_type=pool_key,
+                fingerprint=fingerprint,
+                pool_mode="PREVIEW",
+                seen_key="posts"
+            )
+
+            candidate_depth = len(candidate_data.get("vectors", {}))
+
+            # Rotation exhausted: reset this pool's cursor and the shared seen
+            # set once, then retry from the top instead of starving the feed.
+            if candidate_depth == 0 and self.pool_enabled:
+                logger.info(f"Preview pool exhausted for user {user_id}; resetting cursor + seen and retrying")
+                _incr_metric("cursor_reset_total")
+                self.pool_cache.save_cursor(user_id, pool_key, None, None, fingerprint)
+                self.pool_cache.clear_shown(user_id, "posts", fingerprint)
+                candidate_data = self._fetch_fresh_candidates(
+                    user_id=user_id,
+                    fetch_limit=fetch_limit,
+                    content_type="POSTS",
+                    cursor=None,
+                    high_quality_cursor=None,
+                    pool_content_type=pool_key,
+                    fingerprint=fingerprint,
+                    pool_mode="PREVIEW",
+                    seen_key="posts"
                 )
-                result["rankingStrategy"] = "hybrid"
-                result["fallback"] = "ml-vector-fallback"
-                result["supplyShortfall"] = True
-                result["candidateDepth"] = 0
-                result["eligibleDepth"] = 0
-                return result
+                candidate_depth = len(candidate_data.get("vectors", {}))
+
+            if candidate_depth == 0:
+                # Never leak ALL-pool content into a PREVIEW response. Let the
+                # outer Spring recommendation fallback chain handle degradation.
+                _incr_metric("hybrid_pool_empty_total")
+                logger.warning(f"No preview-pool candidates for user {user_id}; returning supply shortfall")
+                return {
+                    "postIds": [],
+                    "scores": [],
+                    "explanations": [],
+                    "totalCount": 0,
+                    "processingTime": time.time() - start_time,
+                    "rankingStrategy": "hybrid",
+                    "fallback": None,
+                    "supplyShortfall": True,
+                    "degraded": True,
+                    "candidateDepth": 0,
+                    "eligibleDepth": 0,
+                    "hasMore": candidate_data.get("hasMore", False),
+                    "nextCursor": candidate_data.get("nextCursor"),
+                    "distribution": candidate_data.get("distribution", {}),
+                }
 
             scoring_result = self._score_candidates(
                 user_id=user_id, user_vector=user_vector, candidate_data=candidate_data,
@@ -898,22 +917,15 @@ class CoreRecommendationsService:
             )
             top_results = list(scoring_result["scored_posts"][:limit])
             eligible_depth = len(scoring_result["scored_posts"])
-            fallback = None
-            if len(top_results) < limit:
-                fallback_result = self.get_post_recommendations(
-                    user_id=user_id, limit=limit, jwt_token=jwt_token,
-                    include_explanations=False, preferences=preferences
-                )
-                existing = {pid for pid, _ in top_results}
-                for pid, score in zip(fallback_result.get("postIds", []), fallback_result.get("scores", [])):
-                    pid = int(pid)
-                    if pid not in existing and len(top_results) < limit:
-                        top_results.append((pid, float(score)))
-                        existing.add(pid)
-                fallback = "ml-vector-topup"
 
             final_post_ids = [int(post_id) for post_id, _ in top_results]
             final_scores = [float(score) for _, score in top_results]
+            next_cursor = candidate_data.get("nextCursor")
+
+            if self.pool_enabled and final_post_ids:
+                # Shared seen set across pools: a post surfaced by either pool
+                # should not reappear when the user changes strategy.
+                _executor.submit(self.pool_cache.mark_shown, user_id, "posts", final_post_ids, fingerprint)
 
             explanations = []
             if include_explanations and final_post_ids:
@@ -934,13 +946,13 @@ class CoreRecommendationsService:
                 "totalCount": len(final_post_ids),
                 "processingTime": processing_time,
                 "rankingStrategy": "hybrid",
-                "fallback": fallback,
+                "fallback": None,
                 "supplyShortfall": len(final_post_ids) < limit,
                 "candidateDepth": candidate_depth,
                 "eligibleDepth": eligible_depth,
-                "hasMore": False,
-                "nextCursor": None,
-                "distribution": candidate_data["distribution"],
+                "hasMore": candidate_data.get("hasMore", False),
+                "nextCursor": next_cursor,
+                "distribution": candidate_data.get("distribution", {}),
             }
         except Exception as e:
             logger.error(f"Error getting hybrid recommendations: {str(e)}", exc_info=True)
@@ -1046,6 +1058,23 @@ class CoreRecommendationsService:
             )
 
             candidate_count = len(candidate_data.get("vectors", {}))
+            if not candidate_data["vectors"] and self.pool_enabled:
+                # Rotation exhausted: reset the cursor + shared seen set once
+                # and retry from the top instead of starving the feed.
+                logger.info(f"Post pool exhausted for user {user_id}; resetting cursor + seen and retrying")
+                _incr_metric("cursor_reset_total")
+                self.pool_cache.save_cursor(user_id, "posts", None, None, fingerprint)
+                self.pool_cache.clear_shown(user_id, "posts", fingerprint)
+                candidate_data = self._fetch_fresh_candidates(
+                    user_id=user_id,
+                    fetch_limit=fetch_limit,
+                    content_type="POSTS",
+                    cursor=None,
+                    high_quality_cursor=None,
+                    pool_content_type="posts",
+                    fingerprint=fingerprint
+                )
+
             if not candidate_data["vectors"]:
                 logger.warning(f"=== NO CANDIDATES FOUND for user {user_id} ===")
                 logger.warning(f"Candidate fetch returned empty result. Distribution: {candidate_data.get('distribution', {})}")
@@ -1329,10 +1358,18 @@ class CoreRecommendationsService:
 
     def _fetch_candidate_vectors(self, user_id: str, limit: int, content_type: str = "POSTS",
                                  cursor: str = None, high_quality_cursor: str = None,
-                                 fingerprint: Optional[str] = None) -> Dict[str, Any]:
-        """Fetch candidate vectors from the Spring API endpoint"""
+                                 fingerprint: Optional[str] = None,
+                                 pool_mode: str = "ALL",
+                                 pool_key: Optional[str] = None) -> Dict[str, Any]:
+        """Fetch candidate vectors from the Spring API endpoint.
+
+        pool_mode selects the candidate eligibility constraint only; cursor,
+        seen-set, and pagination behaviour are identical across pools. pool_key
+        namespaces cursor/pool state so PREVIEW and ALL do not clobber each other.
+        """
         try:
-            logger.info(f"Fetching candidates for user {user_id} with content_type: {content_type}")
+            pool_key_value = (pool_key or content_type).lower()
+            logger.info(f"Fetching candidates for user {user_id} with content_type: {content_type}, pool: {pool_mode}, pool_key: {pool_key_value}")
 
             url = f"{self.api_base_url}/api/internal/ml/users/{user_id}/candidates"
             params = {
@@ -1340,7 +1377,8 @@ class CoreRecommendationsService:
                 "contentType": content_type.upper(),
                 "includeNewHighQuality": True,
                 "newContentRatio": 0.3,
-                "interactionLookbackDays": 30
+                "interactionLookbackDays": 30,
+                "pool": pool_mode.upper()
             }
 
             # Add cursors if provided
@@ -1385,6 +1423,7 @@ class CoreRecommendationsService:
             logger.info(f"Response Size: {len(response.content)} bytes")
 
             if response.status_code == 200:
+                _incr_metric("candidate_fetch_total")
                 response_data = response.json()
                 logger.info(f"=== SUCCESSFUL RESPONSE DATA ===")
                 logger.info(f"Response structure keys: {list(response_data.keys())}")
@@ -1435,12 +1474,12 @@ class CoreRecommendationsService:
                 with self._cursor_lock:
                     if user_id not in self.cursor_tracker:
                         self.cursor_tracker[user_id] = {}
-                    self.cursor_tracker[user_id][content_type.lower()] = {
+                    self.cursor_tracker[user_id][pool_key_value] = {
                         "cursor": result["nextCursor"],
                         "highQualityCursor": result["nextHighQualityCursor"]
                     }
                 self.pool_cache.save_cursor(
-                    user_id, content_type.lower(),
+                    user_id, pool_key_value,
                     result["nextCursor"], result["nextHighQualityCursor"], fingerprint
                 )
 
@@ -1449,11 +1488,11 @@ class CoreRecommendationsService:
                     try:
                         pool_size = self.pool_cache.insert_candidates(
                             user_id=user_id,
-                            content_type=content_type.lower(),
+                            content_type=pool_key_value,
                             new_vectors=converted_vectors,
                             fingerprint=fingerprint
                         )
-                        logger.info(f"Pool cache updated: {pool_size} total entries for user {user_id} [{content_type.lower()}]")
+                        logger.info(f"Pool cache updated: {pool_size} total entries for user {user_id} [{pool_key_value}]")
                     except Exception as pool_err:
                         logger.warning(f"Pool cache insert failed (non-fatal): {pool_err}")
 
@@ -1535,7 +1574,8 @@ class CoreRecommendationsService:
     def _fetch_fresh_candidates(self, user_id: str, fetch_limit: int, content_type: str,
                                 cursor: Optional[str], high_quality_cursor: Optional[str],
                                 pool_content_type: str, fingerprint: Optional[str] = None,
-                                max_extra_fetches: int = 2) -> Dict[str, Any]:
+                                max_extra_fetches: int = 2, pool_mode: str = "ALL",
+                                seen_key: Optional[str] = None) -> Dict[str, Any]:
         """
         Fetch candidates from the API, filtering out already-shown posts. If
         filtering leaves too few fresh candidates and the API has more to offer
@@ -1556,15 +1596,16 @@ class CoreRecommendationsService:
             candidate_data dict with "vectors" containing only fresh candidates,
             and pagination fields (nextCursor etc.) reflecting the last fetch made
         """
+        effective_seen_key = seen_key or pool_content_type
         candidate_data = self._fetch_candidate_vectors(
             user_id=user_id, limit=fetch_limit, content_type=content_type,
             cursor=cursor, high_quality_cursor=high_quality_cursor,
-            fingerprint=fingerprint
+            fingerprint=fingerprint, pool_mode=pool_mode, pool_key=pool_content_type
         )
-        fresh_vectors = self.pool_cache.filter_shown(user_id, pool_content_type, candidate_data["vectors"], fingerprint)
+        fresh_vectors = self.pool_cache.filter_shown(user_id, effective_seen_key, candidate_data["vectors"], fingerprint)
         filtered_count = len(candidate_data["vectors"]) - len(fresh_vectors)
         if filtered_count:
-            logger.info(f"Filtered {filtered_count} already-shown {pool_content_type} from fresh API fetch")
+            logger.info(f"Filtered {filtered_count} already-shown {effective_seen_key} from fresh API fetch")
         candidate_data["vectors"] = fresh_vectors
 
         extra_fetches = 0
@@ -1578,9 +1619,9 @@ class CoreRecommendationsService:
                 user_id=user_id, limit=fetch_limit, content_type=content_type,
                 cursor=candidate_data.get("nextCursor"),
                 high_quality_cursor=candidate_data.get("nextHighQualityCursor"),
-                fingerprint=fingerprint
+                fingerprint=fingerprint, pool_mode=pool_mode, pool_key=pool_content_type
             )
-            next_fresh = self.pool_cache.filter_shown(user_id, pool_content_type, next_batch["vectors"], fingerprint)
+            next_fresh = self.pool_cache.filter_shown(user_id, effective_seen_key, next_batch["vectors"], fingerprint)
             merged_vectors = dict(candidate_data["vectors"])
             merged_vectors.update(next_fresh)
             # Carry forward pagination state from the latest fetch; accumulate vectors
@@ -1941,12 +1982,11 @@ class CoreRecommendationsService:
             logger.error(f"=== CANDIDATE SCORING FAILED for user {user_id} ===")
             logger.error(f"Error scoring candidates: {e}", exc_info=True)
             logger.error(f"Failure context - Content type: {content_type}, Candidate count: {len(candidate_data.get('vectors', {}))}")
-            # Fallback: return empty rather than zero-scored candidates so hard
-            # rejects / scoring failures never leak into recommendations.
-            post_ids = list(candidate_data["vectors"].keys())
-            logger.warning(f"Fallback: returning empty result for {len(post_ids)} candidates after scoring failure")
-            result["scored_posts"] = []
-            return result
+            _incr_metric("hybrid_scoring_error_total")
+            # Never return a silently empty successful response: callers wrap
+            # this as a degraded/error result so Spring can hit its fallback
+            # chain instead of rendering a blank hybrid feed.
+            raise
 
     def _generate_explanations(self, user_id: str, post_ids: List[int],
                                base_scores: Dict[int, float], enhanced_scores: Dict[int, float],
@@ -2476,6 +2516,15 @@ def feedback_summary(user_id):
     except Exception as e:
         logger.error(f"Error handling feedback summary for user {user_id}: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
+
+@app.route('/metrics', methods=['GET'])
+def get_metrics():
+    """Process-local counters for pool rotation, scoring failures, cursor resets."""
+    with _metrics_lock:
+        snapshot = dict(_metrics)
+    snapshot["uptimeSeconds"] = int(time.time() - _START_TIME)
+    return jsonify(snapshot)
+
 
 @app.route('/stats', methods=['GET'])
 def get_stats():

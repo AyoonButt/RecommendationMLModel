@@ -392,6 +392,11 @@ class HybridParityTest(unittest.TestCase):
         self.assertGreater(scores[1], 0.0)
 
 
+class _StubPoolCache:
+    def load_cursor(self, *args, **kwargs):
+        return {'cursor': None, 'highQualityCursor': None}
+
+
 class HybridSupplyTest(unittest.TestCase):
 
     def setUp(self):
@@ -400,28 +405,36 @@ class HybridSupplyTest(unittest.TestCase):
         )
         self.service.current_jwt_token = None
         self.service._update_jwt_token = lambda token: None
+        self.service.pool_enabled = False
+        self.service._cursor_lock = threading.Lock()
+        self.service._pool_fingerprints = {}
+        self.service.cursor_tracker = {}
+        self.service.pool_cache = _StubPoolCache()
         vector = np.array([1.0, 0.0], dtype=np.float32)
         self.service._get_user_vector = lambda user_id: vector
-        self.service._fetch_preview_candidates = lambda user_id, prefs, limit: {
+        self.service._fetch_fresh_candidates = lambda **kwargs: {
             'vectors': {1: vector}, 'candidates': [], 'distribution': {},
+            'hasMore': False, 'nextCursor': None,
         }
         self.service._score_candidates = lambda **kwargs: {
             'scored_posts': [(1, 0.5)], 'base_scores': {1: 0.5},
             'enhanced_scores': {1: 0.5}, 'rl_actions': [],
         }
-        self.service.get_post_recommendations = lambda **kwargs: {
-            'postIds': list(range(2, 12)), 'scores': [0.4] * 10,
-        }
 
-    def test_short_preview_pool_tops_up_from_ml_vector_path(self):
+        def _must_not_leak(**kwargs):
+            raise AssertionError('hybrid must never top up from the ALL pool')
+
+        self.service.get_post_recommendations = _must_not_leak
+
+    def test_short_preview_pool_returns_supply_shortfall_without_all_pool_leak(self):
         result = self.service.get_hybrid_recommendations(
             user_id='7', limit=10, include_explanations=False, raw_preferences={}
         )
         self.assertEqual(result['rankingStrategy'], 'hybrid')
-        self.assertEqual(result['fallback'], 'ml-vector-topup')
-        self.assertFalse(result['supplyShortfall'])
-        self.assertEqual(len(result['postIds']), 10)
-        self.assertEqual(result['postIds'][0], 1)
+        self.assertIsNone(result['fallback'])
+        self.assertTrue(result['supplyShortfall'])
+        self.assertEqual(result['postIds'], [1])
+        self.assertFalse(result['hasMore'])
 
 
 if __name__ == '__main__':

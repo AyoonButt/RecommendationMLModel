@@ -225,6 +225,14 @@ class CandidatePoolCache:
         except Exception as e:
             logger.warning(f"mark_shown failed (non-fatal) for user {user_id}: {e}")
 
+    def clear_shown(self, user_id: str, content_type: str,
+                    fingerprint: Optional[str] = None) -> None:
+        """Clear the shown set for a pool. Used when rotation is exhausted."""
+        try:
+            self.redis_client.delete(self._shown_key(user_id, content_type, fingerprint))
+        except Exception as e:
+            logger.debug(f"Shown clear failed for user {user_id} [{content_type}]: {e}")
+
     def save_cursor(self, user_id: str, content_type: str,
                     cursor: Optional[str], high_quality_cursor: Optional[str],
                     fingerprint: Optional[str] = None) -> None:
