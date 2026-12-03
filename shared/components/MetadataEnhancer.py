@@ -631,6 +631,8 @@ class MetadataEnhancer:
             # strength, rather than relying on the low resurface probability alone to
             # keep them out of view.
             candidates_by_id = {c.get('postId'): c for c in candidates} if candidates else {}
+            pref_boost_hits = 0
+            hard_reject_hits = 0
 
             for i, post_id in enumerate(post_ids):
                 post_metadata = self._get_cached_metadata(f"post:{post_id}")
@@ -638,6 +640,7 @@ class MetadataEnhancer:
                 # Step 0: Explicit onboarding hard rules from the request contract.
                 if post_metadata and not skip_hard_filters and _preference_hard_reject(post_metadata, preferences):
                     enhanced_scores[i] = -1.0
+                    hard_reject_hits += 1
                     hard_filtered[i] = True
                     continue
 
@@ -707,7 +710,10 @@ class MetadataEnhancer:
                 # Step 3c: Request-supplied soft signals (genres, vibe rejects,
                 # PREFER_SELECTED language). Never a hard filter.
                 if post_metadata and preferences:
-                    enhanced_scores[i] *= _preference_soft_multiplier(post_metadata, preferences)
+                    pref_mult = _preference_soft_multiplier(post_metadata, preferences)
+                    if pref_mult != 1.0:
+                        pref_boost_hits += 1
+                    enhanced_scores[i] *= pref_mult
 
                 if candidate_meta and self.social_boost_enabled:
                     source_details = candidate_meta.get('metadata', {}).get('sourceDetails', {})
@@ -724,6 +730,19 @@ class MetadataEnhancer:
             enhanced_scores = np.clip(enhanced_scores, -1.0, 1.0)
             if hard_filtered.any():
                 enhanced_scores[hard_filtered] = 0.0
+
+            # Preference coverage: if this shows 0 boosts with non-empty genreIds,
+            # candidate metadata is missing genres; if genreIds is empty, the
+            # onboarding payload never reached the ranker.
+            logger.info(
+                "Preference application for user %s: hard_rejects=%d soft_boost_hits=%d/%d "
+                "(prefs genres=%s avoid=%s softAvoid=%s subs=%s)",
+                user_id, hard_reject_hits, pref_boost_hits, len(post_ids),
+                (preferences or {}).get('genreIds'),
+                (preferences or {}).get('avoidGenreIds'),
+                (preferences or {}).get('softAvoidGenreIds'),
+                (preferences or {}).get('subscriptions'),
+            )
 
             return enhanced_scores
 

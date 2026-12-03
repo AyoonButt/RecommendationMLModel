@@ -216,7 +216,7 @@ class RLIntegrationManager:
             )
             
         except Exception as e:
-            logger.error(f"Error in RL enhancement: {e}")
+            logger.error(f"Error in RL enhancement: {e}", exc_info=True)
             return self._create_fallback_result(candidate_posts, start_time)
     
     def process_user_interaction(self, user_id: int, post_id: int, interaction_type: str,
@@ -340,7 +340,10 @@ class RLIntegrationManager:
             'post_embedding': primary_post.get('embedding', [0.0] * 32),
             'post_metadata': primary_post.get('metadata', {}),
             'candidate_count': len(candidate_posts),
-            'avg_candidate_score': np.mean([p.get('score', 0.5) for p in candidate_posts])
+            # Scores may arrive as strings from JSON layers — coerce before numpy.
+            'avg_candidate_score': float(np.mean([
+                float(p.get('score', 0.5) or 0.5) for p in candidate_posts
+            ]) if candidate_posts else 0.5)
         }
         
         return self.state_builder.build_state(user_id, post_id, enhanced_context)
@@ -352,7 +355,11 @@ class RLIntegrationManager:
         
         for i, post in enumerate(candidate_posts):
             enhanced_post = post.copy()
-            original_score = post.get('score', 0.5)
+            # JSON layers can deliver scores as strings — coerce before arithmetic.
+            try:
+                original_score = float(post.get('score', 0.5) or 0.5)
+            except (TypeError, ValueError):
+                original_score = 0.5
             enhanced_post['original_score'] = original_score
             
             # Apply action based on type

@@ -482,12 +482,13 @@ class RLContextualBandit:
             next_states.append(exp.metadata.get('next_state', np.zeros(self.state_dim)))
             dones.append(exp.metadata.get('done', False))
         
-        # Convert to tensors
-        states_tensor = torch.FloatTensor(states).to(self.device)
-        actions_tensor = torch.FloatTensor(actions).to(self.device)
-        rewards_tensor = torch.FloatTensor(rewards).to(self.device)
-        next_states_tensor = torch.FloatTensor(next_states).to(self.device)
-        dones_tensor = torch.BoolTensor(dones).to(self.device)
+        # Convert to tensors — coerce JSON-layer types first (a string reaching a
+        # torch constructor raises "new(): invalid data type 'str'").
+        states_tensor = torch.FloatTensor(np.asarray(states, dtype=np.float32)).to(self.device)
+        actions_tensor = torch.FloatTensor(np.asarray(actions, dtype=np.float32)).to(self.device)
+        rewards_tensor = torch.FloatTensor([float(r) for r in rewards]).to(self.device)
+        next_states_tensor = torch.FloatTensor(np.asarray(next_states, dtype=np.float32)).to(self.device)
+        dones_tensor = torch.BoolTensor([bool(d) for d in dones]).to(self.device)
         
         # Train value network
         self._train_value_network(states_tensor, actions_tensor, rewards_tensor, 

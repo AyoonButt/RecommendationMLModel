@@ -1,3 +1,4 @@
+import json
 import time
 import logging
 import numpy as np
@@ -150,10 +151,10 @@ class RLStateBuilder:
         comment_analysis_features = self._build_comment_analysis_features(post_id, user_id, context)
         
         # Extract scalar features
-        user_satisfaction_score = context.get('user_satisfaction_score', 0.5)
+        user_satisfaction_score = self._as_float(context.get('user_satisfaction_score'), 0.5)
         user_exploration_tendency = self._calculate_exploration_tendency(user_id, context)
-        content_appeal_score = context.get('content_appeal_score', 0.5)
-        content_recency_score = context.get('content_recency_score', 1.0)
+        content_appeal_score = self._as_float(context.get('content_appeal_score'), 0.5)
+        content_recency_score = self._as_float(context.get('content_recency_score'), 1.0)
         
         # Concatenate all features into state vector
         state_vector = np.concatenate([
@@ -201,24 +202,51 @@ class RLStateBuilder:
             state_vector=state_vector
         )
     
+    @staticmethod
+    def _as_float_vector(value: Any, name: str) -> Optional[np.ndarray]:
+        """Coerce an embedding arriving from JSON layers into a float32 vector.
+
+        Vectors may arrive as JSON strings or integer sequences; anything
+        unusable returns None instead of raising (a str reaching numpy/torch
+        dtype construction crashes the whole RL enhancement with
+        "new(): invalid data type 'str'").
+        """
+        try:
+            if isinstance(value, str):
+                value = json.loads(value)
+            arr = np.asarray(value, dtype=np.float32).reshape(-1)
+            if arr.size and bool(np.all(np.isfinite(arr))):
+                return arr
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
+        logger.warning(f"Unusable {name} embedding ({type(value).__name__}); using placeholder")
+        return None
+
+    @staticmethod
+    def _as_float(value: Any, default: float) -> float:
+        """Coerce a scalar feature from JSON layers to float."""
+        try:
+            result = float(value)
+            return result if np.isfinite(result) else default
+        except (TypeError, ValueError):
+            return default
+
     def _get_user_embedding(self, user_id: int, context: Dict[str, Any]) -> np.ndarray:
         """Get user embedding from vector scoring system."""
-        # This would integrate with your existing user embedding system
-        user_embedding = context.get('user_embedding')
-        if user_embedding is not None:
-            return np.array(user_embedding, dtype=np.float32)
-        
+        embedding = self._as_float_vector(context.get('user_embedding'), 'user')
+        if embedding is not None:
+            return embedding
+
         # Fallback: create placeholder embedding
         logger.warning(f"No user embedding found for user {user_id}, using random embedding")
         return np.random.normal(0, 0.1, self.user_embedding_dim).astype(np.float32)
-    
+
     def _get_post_embedding(self, post_id: int, context: Dict[str, Any]) -> np.ndarray:
         """Get post embedding from vector scoring system."""
-        # This would integrate with your existing post embedding system
-        post_embedding = context.get('post_embedding')
-        if post_embedding is not None:
-            return np.array(post_embedding, dtype=np.float32)
-        
+        embedding = self._as_float_vector(context.get('post_embedding'), 'post')
+        if embedding is not None:
+            return embedding
+
         # Fallback: create placeholder embedding
         logger.warning(f"No post embedding found for post {post_id}, using random embedding")
         return np.random.normal(0, 0.1, self.post_embedding_dim).astype(np.float32)

@@ -775,6 +775,17 @@ class CoreRecommendationsService:
             logger.info(f"Processing recommendation request for user {user_id}, "
                        f"content type: {content_type}, "
                        f"language preference: {preferences['contentLanguagePreference']}")
+            logger.info(
+                "Preference payload for user %s: genres=%s avoid=%s softAvoid=%s subs=%s "
+                "excluded=%d ratingAge=%s dates=[%s..%s] durations=[%s-%s/%s-%s] lang=%s/%s",
+                user_id, preferences.get('genreIds'), preferences.get('avoidGenreIds'),
+                preferences.get('softAvoidGenreIds'), preferences.get('subscriptions'),
+                len(preferences.get('excludedTmdbIds') or []), preferences.get('contentRatingAge'),
+                preferences.get('oldestDate') or '-', preferences.get('recentDate') or '-',
+                preferences.get('minMovie'), preferences.get('maxMovie'),
+                preferences.get('minTV'), preferences.get('maxTV'),
+                preferences.get('language') or '-', preferences.get('region') or '-',
+            )
 
             # Get base recommendations
             stage_gate = None
