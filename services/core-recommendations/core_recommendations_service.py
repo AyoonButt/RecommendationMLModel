@@ -869,13 +869,16 @@ class CoreRecommendationsService:
 
             candidate_depth = len(candidate_data.get("vectors", {}))
 
-            # Rotation exhausted: reset this pool's cursor and the shared seen
-            # set once, then retry from the top instead of starving the feed.
+            # Rotation exhausted: first restart the cursor while KEEPING the
+            # shown set so the retry serves genuinely unseen leftovers. Only when
+            # the pool is fully consumed do we clear shown and rotate from the
+            # top — the old behavior cleared both on first exhaustion, which
+            # re-served the same top page on every request for small pools
+            # ("same recommendations over and over").
             if candidate_depth == 0 and self.pool_enabled:
-                logger.info(f"Preview pool exhausted for user {user_id}; resetting cursor + seen and retrying")
+                logger.info(f"Preview pool exhausted for user {user_id}; retrying with seen-set kept")
                 _incr_metric("cursor_reset_total")
                 self.pool_cache.save_cursor(user_id, pool_key, None, None, fingerprint)
-                self.pool_cache.clear_shown(user_id, "posts", fingerprint)
                 candidate_data = self._fetch_fresh_candidates(
                     user_id=user_id,
                     fetch_limit=fetch_limit,
@@ -888,6 +891,21 @@ class CoreRecommendationsService:
                     seen_key="posts"
                 )
                 candidate_depth = len(candidate_data.get("vectors", {}))
+                if candidate_depth == 0:
+                    logger.info(f"Preview pool fully served for user {user_id}; clearing seen and restarting rotation")
+                    self.pool_cache.clear_shown(user_id, "posts", fingerprint)
+                    candidate_data = self._fetch_fresh_candidates(
+                        user_id=user_id,
+                        fetch_limit=fetch_limit,
+                        content_type="POSTS",
+                        cursor=None,
+                        high_quality_cursor=None,
+                        pool_content_type=pool_key,
+                        fingerprint=fingerprint,
+                        pool_mode="PREVIEW",
+                        seen_key="posts"
+                    )
+                    candidate_depth = len(candidate_data.get("vectors", {}))
 
             if candidate_depth == 0:
                 # Never leak ALL-pool content into a PREVIEW response. Let the
@@ -1059,12 +1077,13 @@ class CoreRecommendationsService:
 
             candidate_count = len(candidate_data.get("vectors", {}))
             if not candidate_data["vectors"] and self.pool_enabled:
-                # Rotation exhausted: reset the cursor + shared seen set once
-                # and retry from the top instead of starving the feed.
-                logger.info(f"Post pool exhausted for user {user_id}; resetting cursor + seen and retrying")
+                # Rotation exhausted: first restart the cursor while KEEPING the
+                # shown set so the retry serves genuinely unseen leftovers; only
+                # when the pool is fully consumed clear shown and rotate from the
+                # top (see the Preview-pool block for the full rationale).
+                logger.info(f"Post pool exhausted for user {user_id}; retrying with seen-set kept")
                 _incr_metric("cursor_reset_total")
                 self.pool_cache.save_cursor(user_id, "posts", None, None, fingerprint)
-                self.pool_cache.clear_shown(user_id, "posts", fingerprint)
                 candidate_data = self._fetch_fresh_candidates(
                     user_id=user_id,
                     fetch_limit=fetch_limit,
@@ -1074,6 +1093,18 @@ class CoreRecommendationsService:
                     pool_content_type="posts",
                     fingerprint=fingerprint
                 )
+                if not candidate_data["vectors"]:
+                    logger.info(f"Post pool fully served for user {user_id}; clearing seen and restarting rotation")
+                    self.pool_cache.clear_shown(user_id, "posts", fingerprint)
+                    candidate_data = self._fetch_fresh_candidates(
+                        user_id=user_id,
+                        fetch_limit=fetch_limit,
+                        content_type="POSTS",
+                        cursor=None,
+                        high_quality_cursor=None,
+                        pool_content_type="posts",
+                        fingerprint=fingerprint
+                    )
 
             if not candidate_data["vectors"]:
                 logger.warning(f"=== NO CANDIDATES FOUND for user {user_id} ===")

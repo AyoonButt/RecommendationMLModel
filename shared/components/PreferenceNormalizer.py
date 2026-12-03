@@ -159,35 +159,36 @@ def normalize_preferences(raw: Any) -> Dict[str, Any]:
     }
 
 
+# Fingerprint inputs = the user's TASTE CONTROLS only (settings/onboarding).
+# Volatile feedback state (user vector, liked/disliked keys, feedback counters)
+# is deliberately excluded: it changes after nearly every interaction, which
+# re-keys the rotation cursor/shown-set and made the feed re-serve the same top
+# page forever for fresh accounts ("same recommendations over and over").
+# Rotation now resets only when the user's taste inputs actually change.
 _FINGERPRINT_FIELDS = (
     'contentRatingAge', 'language', 'region', 'contentLanguagePreference',
     'genreIds', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds',
     'subscriptions', 'oldestDate', 'recentDate', 'minMovie', 'maxMovie', 'minTV', 'maxTV',
-    'likedTmdbKeys', 'dislikedTmdbKeys', 'feedbackVersion', 'positiveCount', 'genreCount',
 )
 
 _FINGERPRINT_ID_FIELDS = (
     'genreIds', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds', 'subscriptions',
-    'likedTmdbKeys', 'dislikedTmdbKeys',
 )
 
 
 def compute_preference_fingerprint(preferences: Any,
                                    user_vector: Optional[np.ndarray] = None) -> str:
-    """Deterministic cache key fragment for normalized preferences and a user vector."""
+    """Deterministic cache key fragment for normalized preferences.
+
+    `user_vector` is accepted for call-site compatibility but is intentionally
+    NOT part of the key — see _FINGERPRINT_FIELDS. The vector is a scoring
+    input that is EMA-updated by interactions; folding it into pagination/pool
+    identity reset the rotation cursor after every scroll.
+    """
     normalized = normalize_preferences(preferences)
     payload = {key: normalized.get(key) for key in _FINGERPRINT_FIELDS}
     for key in _FINGERPRINT_ID_FIELDS:
         payload[key] = sorted(payload[key] or [])
-
-    vector_norm = 0.0
-    vector_hash = ''
-    if user_vector is not None:
-        vector = np.asarray(user_vector, dtype=np.float32)
-        vector_norm = float(np.linalg.norm(vector))
-        vector_hash = hashlib.sha256(np.round(vector, 4).tobytes()).hexdigest()[:12]
-    payload['vectorNorm'] = round(vector_norm, 4)
-    payload['vectorHash'] = vector_hash
 
     canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:16]

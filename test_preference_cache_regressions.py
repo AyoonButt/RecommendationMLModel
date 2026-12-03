@@ -184,7 +184,7 @@ class PreferenceFingerprintTest(unittest.TestCase):
     def vector(self):
         return np.array([1.0, 0.0, 0.0], dtype=np.float32)
 
-    def test_fingerprint_changes_with_preferences_and_vector(self):
+    def test_fingerprint_tracks_taste_inputs_not_volatile_feedback(self):
         base = normalize_preferences({'contentRatingAge': 13, 'genreIds': [1, 2]})
         vector = self.vector()
         fingerprint = compute_preference_fingerprint(base, vector)
@@ -197,10 +197,20 @@ class PreferenceFingerprintTest(unittest.TestCase):
             'avoidGenreIds': [3], 'subscriptions': [8], 'maxMovie': 120,
         })
         self.assertNotEqual(compute_preference_fingerprint(stricter, vector), fingerprint)
-        self.assertNotEqual(
+
+        # Volatile feedback state must NOT re-key pagination state: the user
+        # vector is EMA-updated by interactions and the feedback counters move
+        # on every like/save, so including them reset the rotation cursor and
+        # re-served the same top page forever for fresh accounts.
+        self.assertEqual(
             compute_preference_fingerprint(base, np.array([2.0, 0.0, 0.0], dtype=np.float32)),
             fingerprint,
         )
+        with_feedback = normalize_preferences({
+            'contentRatingAge': 13, 'genreIds': [1, 2],
+            'feedbackVersion': 123, 'positiveCount': 10, 'genreCount': 5,
+        })
+        self.assertEqual(compute_preference_fingerprint(with_feedback, vector), fingerprint)
 
     def test_all_pool_keys_carry_the_fingerprint(self):
         redis = MockRedis()
