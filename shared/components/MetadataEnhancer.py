@@ -86,6 +86,73 @@ def _post_language(post_meta: Dict) -> str:
     return str(raw).strip().lower().split('-', 1)[0] if raw else ""
 
 
+def _post_type(post_meta: Dict) -> str:
+    raw = _first_value(post_meta, 'type', 'mediaType', 'media_type', 'postType')
+    if not raw:
+        raw = (post_meta.get('categoricalFeatures') or {}).get('type')
+    return str(raw).strip().lower() if raw else ""
+
+
+def _post_runtime(post_meta: Dict) -> Optional[int]:
+    raw = _first_value(post_meta, 'runtime', 'duration')
+    try:
+        return int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _post_release_year(post_meta: Dict) -> Optional[int]:
+    raw = _first_value(post_meta, 'releaseDate', 'release_date')
+    if raw:
+        try:
+            return int(str(raw)[:4])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+# Virtual genres (backend VirtualGenres.kt, ids 9001+): predicate mirror using
+# the same structured fields the backend SQL/Kotlin predicates use. Unknown
+# type metadata never satisfies a type-specific category here; the backend
+# re-checks after hydration with authoritative PostDto fields.
+def _matches_virtual_genre(post_meta: Dict, virtual_id: int) -> bool:
+    genres = set(_post_genre_ids(post_meta))
+    lang = _post_language(post_meta)
+    ptype = _post_type(post_meta)
+    if virtual_id == 9001:  # Anime: East Asian animation
+        return 16 in genres and lang in ('ja', 'zh', 'ko')
+    if virtual_id == 9002:  # K-Drama
+        return ptype == 'tv' and 18 in genres and lang == 'ko'
+    if virtual_id == 9003:  # C-Drama
+        return ptype == 'tv' and 18 in genres and lang == 'zh'
+    if virtual_id == 9004:  # J-Drama
+        return ptype == 'tv' and 18 in genres and lang == 'ja'
+    if virtual_id == 9005:  # Bollywood
+        return ptype == 'movie' and lang == 'hi'
+    if virtual_id == 9006:  # Tollywood
+        return ptype == 'movie' and lang == 'te'
+    if virtual_id == 9007:  # Kollywood
+        return ptype == 'movie' and lang == 'ta'
+    if virtual_id == 9008:  # Telenovela
+        return ptype == 'tv' and lang == 'es' and bool(genres & {18, 10766})
+    if virtual_id == 9009:  # Limited Series
+        try:
+            seasons = int(post_meta.get('numberOfSeasons'))
+            episodes = int(post_meta.get('numberOfEpisodes'))
+        except (TypeError, ValueError):
+            return False
+        return ptype == 'tv' and seasons == 1 and 1 <= episodes <= 12
+    if virtual_id == 9010:  # Short Films
+        runtime = _post_runtime(post_meta)
+        return ptype == 'movie' and runtime is not None and runtime < 40
+    if virtual_id == 9011:  # Classics
+        year = _post_release_year(post_meta)
+        return year is not None and year < 1980
+    if virtual_id == 9013:  # Crime Documentaries
+        return 99 in genres and 80 in genres
+    return False
+
+
 def _post_tmdb_id(post_meta: Dict) -> Optional[int]:
     raw = _first_value(post_meta, 'tmdbId', 'tmdb_id')
     try:
@@ -198,6 +265,12 @@ def _preference_soft_multiplier(post_meta: Dict, preferences: Optional[Dict]) ->
     if preferences.get('preferSelectedLanguage') and \
             _post_language(post_meta) == preferences.get('language', ''):
         score += 0.10
+    # Virtual genres (Anime, K-Drama, ...) are the strongest soft signal: a
+    # match outweighs several ordinary genre matches so niche intent is not
+    # crowded out by popular adjacent titles (e.g. anime vs western animation).
+    virtual = preferences.get('virtualGenres') or []
+    if virtual and any(_matches_virtual_genre(post_meta, int(v)) for v in virtual):
+        score += 0.30
     return max(0.25, 1.0 + score)
 
 from AvoidedSignalTracker import AvoidedSignalTracker

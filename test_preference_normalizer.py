@@ -123,6 +123,52 @@ class PreferenceNormalizerTest(unittest.TestCase):
             {'tmdbId': 1, 'genreIds': [27], 'categoricalFeatures': {'language': 'fr'}}, prefs
         ))
 
+    def test_virtual_genres_are_normalized_and_filtered_to_known_ids(self):
+        normalized = normalize_preferences({
+            'genreIds': [16, 35],
+            'virtualGenres': [9001, 9002, 9002, 9999, -3, 'bad'],
+        })
+        self.assertEqual(normalized['virtualGenres'], [9001, 9002])
+        self.assertEqual(normalized['genreIds'], [16, 35])
+
+    def test_virtual_genre_match_boosts_anime_over_western_animation(self):
+        prefs = normalize_preferences({
+            'language': 'en',
+            'genreIds': [16],
+            'virtualGenres': [9001],
+        })
+        anime = _preference_soft_multiplier(
+            {'genreIds': [16], 'type': 'tv', 'originalLanguage': 'ja'}, prefs
+        )
+        western_animation = _preference_soft_multiplier(
+            {'genreIds': [16], 'type': 'movie', 'originalLanguage': 'en'}, prefs
+        )
+        self.assertGreater(anime, western_animation + 0.25)
+        # Virtual matches stay soft: they never hard-filter other tastes out.
+        self.assertFalse(_preference_hard_reject(
+            {'tmdbId': 1, 'genreIds': [16], 'type': 'movie', 'originalLanguage': 'en'}, prefs
+        ))
+
+    def test_virtual_genre_crime_documentaries_predicate(self):
+        prefs = normalize_preferences({'virtualGenres': [9013]})
+        crime_doc = _preference_soft_multiplier(
+            {'genreIds': [99, 80], 'type': 'movie'}, prefs
+        )
+        nature_doc = _preference_soft_multiplier(
+            {'genreIds': [99, 36], 'type': 'movie'}, prefs
+        )
+        self.assertGreater(crime_doc, nature_doc)
+
+    def test_virtual_genre_kdrama_predicate(self):
+        prefs = normalize_preferences({'virtualGenres': [9002]})
+        kdrama = _preference_soft_multiplier(
+            {'genreIds': [18], 'type': 'tv', 'originalLanguage': 'ko'}, prefs
+        )
+        korean_variety = _preference_soft_multiplier(
+            {'genreIds': [10764], 'type': 'tv', 'originalLanguage': 'ko'}, prefs
+        )
+        self.assertGreater(kdrama, korean_variety)
+
 
 if __name__ == '__main__':
     unittest.main()

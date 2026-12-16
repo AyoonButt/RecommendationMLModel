@@ -102,6 +102,15 @@ def _feedback_keys(value: Any) -> List[str]:
     return sorted(result)[:200]
 
 
+# Virtual genre ids (9001+) are backend-defined taste categories TMDB does
+# not mark as genres (Anime, K-Drama, ...); see backend VirtualGenres.kt.
+VIRTUAL_GENRE_IDS = {9001,9002,9003,9004,9005,9006,9007,9008,9009,9010,9011,9013}  # 9012 Superhero scrapped
+
+
+def _virtual_genres(value: Any) -> List[int]:
+    return [gid for gid in _positive_ids(value) if gid in VIRTUAL_GENRE_IDS]
+
+
 def _nonnegative_int(value: Any, *, default: int = 0, high: int = 10000) -> int:
     parsed = _int(value, low=0, high=high, default=default)
     return parsed if parsed is not None else default
@@ -140,6 +149,7 @@ def normalize_preferences(raw: Any) -> Dict[str, Any]:
         "maxTV": _int(_first(data, "maxTV", "max_tv"), low=1, high=_TV_RUNTIME_MAX),
         "subscriptions": _positive_ids(_first(data, "subscriptions")),
         "genreIds": _positive_ids(_first(data, "genreIds", "genre_ids")),
+        "virtualGenres": _virtual_genres(_first(data, "virtualGenres", "virtual_genres")),
         "avoidGenreIds": _positive_ids(_first(data, "avoidGenreIds", "avoid_genre_ids")),
         "softAvoidGenreIds": _positive_ids(_first(data, "softAvoidGenreIds", "soft_avoid_genre_ids")),
         "contentRatingAge": _int(
@@ -167,12 +177,12 @@ def normalize_preferences(raw: Any) -> Dict[str, Any]:
 # Rotation now resets only when the user's taste inputs actually change.
 _FINGERPRINT_FIELDS = (
     'contentRatingAge', 'language', 'region', 'contentLanguagePreference',
-    'genreIds', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds',
+    'genreIds', 'virtualGenres', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds',
     'subscriptions', 'oldestDate', 'recentDate', 'minMovie', 'maxMovie', 'minTV', 'maxTV',
 )
 
 _FINGERPRINT_ID_FIELDS = (
-    'genreIds', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds', 'subscriptions',
+    'genreIds', 'virtualGenres', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds', 'subscriptions',
 )
 
 
