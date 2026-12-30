@@ -74,7 +74,8 @@ class RLEnhancedMetadataEnhancer(MetadataEnhancer):
     def enhance_scores(self, user_id: str, post_ids: List[int], base_scores: np.ndarray,
                        candidates: List[Dict] = None, content_type: str = "posts",
                        preferences: Optional[Dict[str, Any]] = None,
-                       skip_hard_filters: bool = False) -> np.ndarray:
+                       skip_hard_filters: bool = False,
+                       anchor_weights: Optional[Dict[str, float]] = None) -> np.ndarray:
         """
         TMDB ToS Compliant RL enhancement.
 
@@ -92,7 +93,8 @@ class RLEnhancedMetadataEnhancer(MetadataEnhancer):
         # Step 1: Apply compliant base enhancement
         enhanced_scores = super().enhance_scores(
             user_id, post_ids, base_scores, candidates, content_type, preferences,
-            skip_hard_filters=skip_hard_filters
+            skip_hard_filters=skip_hard_filters,
+            anchor_weights=anchor_weights
         )
 
         # Step 2: Prepare candidate posts for RL processing

@@ -127,6 +127,8 @@ def _matches_virtual_genre(post_meta: Dict, virtual_id: int) -> bool:
         return ptype == 'tv' and 18 in genres and lang == 'zh'
     if virtual_id == 9004:  # J-Drama
         return ptype == 'tv' and 18 in genres and lang == 'ja'
+    if virtual_id == 9015:  # Asian Cinema: East Asian live-action movies
+        return ptype == 'movie' and 16 not in genres and lang in ('ja', 'zh', 'ko')
     if virtual_id == 9005:  # Bollywood
         return ptype == 'movie' and lang == 'hi'
     if virtual_id == 9006:  # Tollywood
@@ -272,6 +274,35 @@ def _preference_soft_multiplier(post_meta: Dict, preferences: Optional[Dict]) ->
     if virtual and any(_matches_virtual_genre(post_meta, int(v)) for v in virtual):
         score += 0.30
     return max(0.25, 1.0 + score)
+
+
+def _post_tmdb_key(post_meta: Dict) -> Optional[str]:
+    tmdb_id = _post_tmdb_id(post_meta)
+    media_type = _post_type(post_meta)
+    if tmdb_id is None or media_type not in ("movie", "tv"):
+        return None
+    return f"{tmdb_id}:{media_type}"
+
+
+def _anchor_similarity_multiplier(post_meta: Dict,
+                                  anchor_weights: Optional[Dict[str, float]]) -> float:
+    """Bounded multiplicative boost for backend-resolved anchor neighbors."""
+    if not anchor_weights:
+        return 1.0
+    key = _post_tmdb_key(post_meta)
+    if not key:
+        return 1.0
+    raw = anchor_weights.get(key)
+    if raw is None:
+        return 1.0
+    try:
+        weight = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    if not np.isfinite(weight) or weight <= 0.0:
+        return 1.0
+    max_boost = float(os.environ.get('ANCHOR_SIMILARITY_MAX_BOOST', '0.25'))
+    return 1.0 + max(0.0, min(0.75, max_boost)) * min(1.0, weight)
 
 from AvoidedSignalTracker import AvoidedSignalTracker
 from TrackingSignalTracker import TrackingSignalTracker
@@ -637,7 +668,8 @@ class MetadataEnhancer:
     def enhance_scores(self, user_id: str, post_ids: List[int], base_scores: np.ndarray,
                        candidates: List[Dict] = None, content_type: str = "posts",
                        preferences: Optional[Dict] = None,
-                       skip_hard_filters: bool = False) -> np.ndarray:
+                       skip_hard_filters: bool = False,
+                       anchor_weights: Optional[Dict[str, float]] = None) -> np.ndarray:
         """
         TMDB ToS Compliant score enhancement.
 
@@ -706,6 +738,7 @@ class MetadataEnhancer:
             candidates_by_id = {c.get('postId'): c for c in candidates} if candidates else {}
             pref_boost_hits = 0
             hard_reject_hits = 0
+            anchor_boost_hits = 0
 
             for i, post_id in enumerate(post_ids):
                 post_metadata = self._get_cached_metadata(f"post:{post_id}")
@@ -788,6 +821,12 @@ class MetadataEnhancer:
                         pref_boost_hits += 1
                     enhanced_scores[i] *= pref_mult
 
+                if post_metadata and anchor_weights:
+                    anchor_mult = _anchor_similarity_multiplier(post_metadata, anchor_weights)
+                    if anchor_mult != 1.0:
+                        anchor_boost_hits += 1
+                    enhanced_scores[i] *= anchor_mult
+
                 if candidate_meta and self.social_boost_enabled:
                     source_details = candidate_meta.get('metadata', {}).get('sourceDetails', {})
                     if source_details.get('isSocialCandidate'):
@@ -809,8 +848,9 @@ class MetadataEnhancer:
             # onboarding payload never reached the ranker.
             logger.info(
                 "Preference application for user %s: hard_rejects=%d soft_boost_hits=%d/%d "
-                "(prefs genres=%s avoid=%s softAvoid=%s subs=%s)",
+                "anchor_boost_hits=%d/%d (prefs genres=%s avoid=%s softAvoid=%s subs=%s)",
                 user_id, hard_reject_hits, pref_boost_hits, len(post_ids),
+                anchor_boost_hits, len(post_ids),
                 (preferences or {}).get('genreIds'),
                 (preferences or {}).get('avoidGenreIds'),
                 (preferences or {}).get('softAvoidGenreIds'),

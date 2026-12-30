@@ -25,7 +25,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), '../../shared/components
 from VectorScorer import compute_scores
 from MockRedis import MockRedis
 from CandidatePoolCache import CandidatePoolCache
-from PreferenceNormalizer import normalize_preferences, compute_preference_fingerprint
+from PreferenceNormalizer import normalize_preferences, normalize_anchor_neighborhood, compute_preference_fingerprint
 from SocialContextProcessor import (
     blend_user_vector,
     select_social_candidates,
@@ -769,6 +769,9 @@ class CoreRecommendationsService:
             limit = request_data.get("limit", 20)
             include_explanations = request_data.get("includeExplanations", True)
             preferences = normalize_preferences(request_data.get("preferences"))
+            anchor_weights = normalize_anchor_neighborhood(
+                request_data.get("anchorNeighborhood") or request_data.get("anchor_neighborhood")
+            )
             ranking_strategy = str(request_data.get("rankingStrategy") or "").lower()
             preview_alignment = bool(request_data.get("previewAlignment", False))
 
@@ -807,13 +810,15 @@ class CoreRecommendationsService:
                     result = self.get_hybrid_recommendations(
                         user_id=user_id, limit=limit, jwt_token=jwt_token,
                         include_explanations=include_explanations,
-                        raw_preferences=request_data.get("preferences")
+                        raw_preferences=request_data.get("preferences"),
+                        anchor_neighborhood=anchor_weights
                     )
                 else:
                     result = self.get_post_recommendations(
                         user_id=user_id, limit=limit, jwt_token=jwt_token,
                         include_explanations=include_explanations,
-                        preferences=preferences
+                        preferences=preferences,
+                        anchor_neighborhood=anchor_weights
                     )
                 if stage_gate:
                     result["stageGate"] = stage_gate
@@ -840,7 +845,8 @@ class CoreRecommendationsService:
 
     def get_hybrid_recommendations(self, user_id: str, limit: int = 20,
                                    jwt_token: str = None, include_explanations: bool = True,
-                                   raw_preferences: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                                   raw_preferences: Optional[Dict[str, Any]] = None,
+                                   anchor_neighborhood: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
         """Hybrid (preview-constrained) ranking. Uses the same cursor/seen/
         pagination pipeline as the ALL pool, but fetches only preview-eligible
         candidates (pool_mode=PREVIEW). Ranking reuses _score_candidates."""
@@ -855,6 +861,7 @@ class CoreRecommendationsService:
                 user_vector = np.zeros(64, dtype=np.float32)
 
             preferences = normalize_preferences(raw_preferences)
+            anchor_weights = normalize_anchor_neighborhood(anchor_neighborhood)
             fetch_limit = max(limit * 2, 50)
             fingerprint = compute_preference_fingerprint(preferences, user_vector)
             pool_key = "posts-preview"
@@ -942,7 +949,8 @@ class CoreRecommendationsService:
 
             scoring_result = self._score_candidates(
                 user_id=user_id, user_vector=user_vector, candidate_data=candidate_data,
-                content_type="posts", preferences=preferences, hybrid=True
+                content_type="posts", preferences=preferences, hybrid=True,
+                anchor_weights=anchor_weights
             )
             top_results = list(scoring_result["scored_posts"][:limit])
             eligible_depth = len(scoring_result["scored_posts"])
@@ -989,11 +997,13 @@ class CoreRecommendationsService:
 
     def get_post_recommendations(self, user_id: str, limit: int = 20,
                                   jwt_token: str = None, include_explanations: bool = True,
-                                  preferences: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                                  preferences: Optional[Dict[str, Any]] = None,
+                                  anchor_neighborhood: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
         """Get post recommendations using the vector similarity scoring"""
         try:
             # Update JWT token for this request
             self._update_jwt_token(jwt_token)
+            anchor_weights = normalize_anchor_neighborhood(anchor_neighborhood)
 
             start_time = time.time()
             logger.info(f"=== POST RECOMMENDATIONS REQUEST for user {user_id} ===")
@@ -1140,7 +1150,8 @@ class CoreRecommendationsService:
                 candidate_data=candidate_data,
                 content_type="posts",
                 preferences=preferences,
-                social_post_ids=social_post_ids
+                social_post_ids=social_post_ids,
+                anchor_weights=anchor_weights
             )
 
             # Take top results
@@ -1843,7 +1854,8 @@ class CoreRecommendationsService:
                           candidate_data: Dict[str, Any], content_type: str,
                           preferences: Optional[Dict[str, Any]] = None,
                           social_post_ids: Optional[set] = None,
-                          hybrid: bool = False) -> Dict[str, Any]:
+                          hybrid: bool = False,
+                          anchor_weights: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
         """
         Score candidate posts using the vector similarity scoring with metadata enhancement.
 
@@ -1916,7 +1928,8 @@ class CoreRecommendationsService:
                 candidates=candidates,
                 content_type=content_type,
                 preferences=preferences,
-                skip_hard_filters=hybrid
+                skip_hard_filters=hybrid,
+                anchor_weights=anchor_weights
             )
             logger.info(f"Metadata enhancement complete. Enhanced score range: [{enhanced_scores.min():.4f}, {enhanced_scores.max():.4f}]")
             logger.info(f"Mean enhanced score: {enhanced_scores.mean():.4f}, Std: {enhanced_scores.std():.4f}")

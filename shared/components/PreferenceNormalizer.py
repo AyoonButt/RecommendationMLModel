@@ -10,6 +10,7 @@ constraint, and genre/vibe signals remain soft ranking signals.
 
 import hashlib
 import json
+import math
 from datetime import date
 from typing import Any, Dict, List, Optional
 
@@ -77,6 +78,26 @@ def _positive_ids(value: Any) -> List[int]:
     return result
 
 
+def normalize_anchor_neighborhood(value: Any) -> Dict[str, float]:
+    """Validate backend-resolved anchor neighbor weights ("tmdbId:type" -> 0..1)."""
+    if not isinstance(value, dict):
+        return {}
+    result: Dict[str, float] = {}
+    for raw_key, raw_weight in value.items():
+        keys = _feedback_keys([raw_key])
+        if not keys:
+            continue
+        try:
+            weight = float(raw_weight)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(weight) or weight <= 0.0:
+            continue
+        result[keys[0]] = min(1.0, max(0.0, weight))
+    ordered = sorted(result.items(), key=lambda item: (-item[1], item[0]))[:200]
+    return dict(ordered)
+
+
 def _feedback_keys(value: Any) -> List[str]:
     if not isinstance(value, (list, tuple, set)):
         return []
@@ -104,7 +125,7 @@ def _feedback_keys(value: Any) -> List[str]:
 
 # Virtual genre ids (9001+) are backend-defined taste categories TMDB does
 # not mark as genres (Anime, K-Drama, ...); see backend VirtualGenres.kt.
-VIRTUAL_GENRE_IDS = {9001,9002,9003,9004,9005,9006,9007,9008,9009,9010,9011,9013}  # 9012 Superhero scrapped
+VIRTUAL_GENRE_IDS = {9001,9002,9003,9004,9005,9006,9007,9008,9009,9010,9011,9013,9015}  # 9012 Superhero scrapped; 9014 Holiday dropped
 
 
 def _virtual_genres(value: Any) -> List[int]:
@@ -161,6 +182,7 @@ def normalize_preferences(raw: Any) -> Dict[str, Any]:
         "excludedTmdbIds": _positive_ids(_first(data, "excludedTmdbIds", "excluded_tmdb_ids")),
         "likedTmdbKeys": _feedback_keys(_first(data, "likedTmdbKeys", "liked_tmdb_keys")),
         "dislikedTmdbKeys": _feedback_keys(_first(data, "dislikedTmdbKeys", "disliked_tmdb_keys")),
+        "anchorTmdbKeys": _feedback_keys(_first(data, "anchorTmdbKeys", "anchor_tmdb_keys")),
         "feedbackVersion": _nonnegative_int(
             _first(data, "feedbackVersion", "feedback_version"), high=2**63 - 1
         ),
@@ -179,10 +201,12 @@ _FINGERPRINT_FIELDS = (
     'contentRatingAge', 'language', 'region', 'contentLanguagePreference',
     'genreIds', 'virtualGenres', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds',
     'subscriptions', 'oldestDate', 'recentDate', 'minMovie', 'maxMovie', 'minTV', 'maxTV',
+    'anchorTmdbKeys',
 )
 
 _FINGERPRINT_ID_FIELDS = (
-    'genreIds', 'virtualGenres', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds', 'subscriptions',
+    'genreIds', 'virtualGenres', 'avoidGenreIds', 'softAvoidGenreIds', 'excludedTmdbIds',
+    'subscriptions', 'anchorTmdbKeys',
 )
 
 

@@ -149,6 +149,17 @@ class PreferenceNormalizerTest(unittest.TestCase):
             {'tmdbId': 1, 'genreIds': [16], 'type': 'movie', 'originalLanguage': 'en'}, prefs
         ))
 
+    def test_virtual_genre_asian_cinema_is_known_and_matches_live_action(self):
+        prefs = normalize_preferences({'virtualGenres': [9015]})
+        self.assertEqual(prefs['virtualGenres'], [9015])
+        from shared.components.MetadataEnhancer import _matches_virtual_genre
+        self.assertTrue(_matches_virtual_genre(
+            {'type': 'movie', 'genreIds': '18,80', 'originalLanguage': 'ko'}, 9015))
+        self.assertFalse(_matches_virtual_genre(
+            {'type': 'movie', 'genreIds': '16,18', 'originalLanguage': 'ja'}, 9015))
+        self.assertFalse(_matches_virtual_genre(
+            {'type': 'tv', 'genreIds': '18', 'originalLanguage': 'ko'}, 9015))
+
     def test_virtual_genre_crime_documentaries_predicate(self):
         prefs = normalize_preferences({'virtualGenres': [9013]})
         crime_doc = _preference_soft_multiplier(
