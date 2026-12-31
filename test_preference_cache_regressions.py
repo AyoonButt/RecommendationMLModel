@@ -447,5 +447,91 @@ class HybridSupplyTest(unittest.TestCase):
         self.assertFalse(result['hasMore'])
 
 
+class _ExhaustionPoolCache:
+    def __init__(self):
+        self.cleared = 0
+
+    def load_cursor(self, *args, **kwargs):
+        return {'cursor': None, 'highQualityCursor': None}
+
+    def save_cursor(self, *args, **kwargs):
+        return None
+
+    def pull_candidates(self, *args, **kwargs):
+        return {}
+
+    def clear_shown(self, *args, **kwargs):
+        self.cleared += 1
+
+    def mark_shown(self, *args, **kwargs):
+        return None
+
+
+class PoolExhaustionFlagTest(unittest.TestCase):
+
+    def _service(self):
+        service = service_module.CoreRecommendationsService.__new__(
+            service_module.CoreRecommendationsService
+        )
+        service.current_jwt_token = None
+        service._update_jwt_token = lambda token: None
+        service.pool_enabled = True
+        service.social_context_enabled = False
+        service.social_vector_max_weight = 0.35
+        service.social_min_friends = 3
+        service._cursor_lock = threading.Lock()
+        service._pool_fingerprints = {}
+        service.cursor_tracker = {}
+        service.pool_cache = _ExhaustionPoolCache()
+        vector = np.array([1.0, 0.0], dtype=np.float32)
+        service._get_user_vector = lambda user_id: vector
+        service.metadata_enhancer = types.SimpleNamespace(
+            filter_hard_rejected=lambda *args, **kwargs: []
+        )
+        service._score_candidates = lambda **kwargs: {
+            'scored_posts': [(1, 0.5)], 'base_scores': {1: 0.5},
+            'enhanced_scores': {1: 0.5}, 'rl_actions': [],
+        }
+        service._generate_explanations = lambda **kwargs: []
+        service._inject_social_candidates = lambda *args, **kwargs: set()
+        def fetch(**kwargs):
+            # Empty while the seen set is intact; after clear_shown the same
+            # catalog becomes visible again and is served as a rotated repeat.
+            if service.pool_cache.cleared == 0:
+                return {
+                    'vectors': {}, 'candidates': [], 'distribution': {},
+                    'hasMore': False, 'nextCursor': None,
+                    'nextHighQualityCursor': None,
+                }
+            return {
+                'vectors': {1: vector}, 'candidates': [], 'distribution': {},
+                'hasMore': False, 'nextCursor': None,
+                'nextHighQualityCursor': None,
+            }
+        service._fetch_fresh_candidates = fetch
+        return service
+
+    def test_hybrid_marks_pool_exhausted_when_rotation_restarts(self):
+        service = self._service()
+        result = service.get_hybrid_recommendations(
+            user_id='7', limit=10, include_explanations=False, raw_preferences={}
+        )
+        self.assertTrue(result['poolExhausted'])
+        self.assertEqual(result['postIds'], [1])
+        self.assertEqual(service.pool_cache.cleared, 1)
+
+    def test_post_marks_pool_exhausted_when_rotation_restarts(self):
+        service = self._service()
+        # Post path calls blend_user_vector and social metadata; patch the
+        # non-essential social branch result shape.
+        service._fetch_social_context = lambda *args, **kwargs: None
+        result = service.get_post_recommendations(
+            user_id='7', limit=10, include_explanations=False, preferences={}
+        )
+        self.assertTrue(result['poolExhausted'])
+        self.assertEqual(result['postIds'], [1])
+        self.assertEqual(service.pool_cache.cleared, 1)
+
+
 if __name__ == '__main__':
     unittest.main()

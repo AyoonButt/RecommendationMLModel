@@ -832,6 +832,7 @@ class CoreRecommendationsService:
                 "returned": len(result.get("postIds", [])),
                 "zeroScoreInTopN": any(s == 0.0 for s in scores),
                 "supplyShortfall": bool(result.get("supplyShortfall")),
+                "poolExhausted": bool(result.get("poolExhausted")),
                 "engineEmpty": len(result.get("postIds", [])) == 0,
             })
 
@@ -854,6 +855,7 @@ class CoreRecommendationsService:
             self._update_jwt_token(jwt_token)
             start_time = time.time()
             logger.info(f"=== HYBRID RECOMMENDATIONS REQUEST for user {user_id} ===")
+            pool_exhausted = False
 
             user_vector = self._get_user_vector(user_id)
             if user_vector is None:
@@ -911,6 +913,7 @@ class CoreRecommendationsService:
                 candidate_depth = len(candidate_data.get("vectors", {}))
                 if candidate_depth == 0:
                     logger.info(f"Preview pool fully served for user {user_id}; clearing seen and restarting rotation")
+                    pool_exhausted = True
                     self.pool_cache.clear_shown(user_id, "posts", fingerprint)
                     candidate_data = self._fetch_fresh_candidates(
                         user_id=user_id,
@@ -939,6 +942,7 @@ class CoreRecommendationsService:
                     "rankingStrategy": "hybrid",
                     "fallback": None,
                     "supplyShortfall": True,
+                    "poolExhausted": pool_exhausted,
                     "degraded": True,
                     "candidateDepth": 0,
                     "eligibleDepth": 0,
@@ -985,6 +989,7 @@ class CoreRecommendationsService:
                 "rankingStrategy": "hybrid",
                 "fallback": None,
                 "supplyShortfall": len(final_post_ids) < limit,
+                "poolExhausted": pool_exhausted,
                 "candidateDepth": candidate_depth,
                 "eligibleDepth": eligible_depth,
                 "hasMore": candidate_data.get("hasMore", False),
@@ -1008,6 +1013,7 @@ class CoreRecommendationsService:
             start_time = time.time()
             logger.info(f"=== POST RECOMMENDATIONS REQUEST for user {user_id} ===")
             logger.info(f"Request params - limit: {limit}, include_explanations: {include_explanations}")
+            pool_exhausted = False
 
             fetch_limit = limit * 2  # Get more candidates for better selection
             logger.info(f"Fetching user vector for user {user_id}...")
@@ -1116,6 +1122,7 @@ class CoreRecommendationsService:
                 )
                 if not candidate_data["vectors"]:
                     logger.info(f"Post pool fully served for user {user_id}; clearing seen and restarting rotation")
+                    pool_exhausted = True
                     self.pool_cache.clear_shown(user_id, "posts", fingerprint)
                     candidate_data = self._fetch_fresh_candidates(
                         user_id=user_id,
@@ -1137,6 +1144,7 @@ class CoreRecommendationsService:
                     "explanations": [],
                     "totalCount": 0,
                     "processingTime": time.time() - start_time,
+                    "poolExhausted": pool_exhausted,
                     "message": "No candidates found"
                 }
 
@@ -1200,6 +1208,7 @@ class CoreRecommendationsService:
                 "nextCursor": candidate_data["nextCursor"],
                 "nextHighQualityCursor": candidate_data["nextHighQualityCursor"],
                 "distribution": candidate_data["distribution"],
+                "poolExhausted": pool_exhausted,
                 "socialContext": {
                     "enabled": self.social_context_enabled,
                     "vectorBlendApplied": social_meta["applied"],
