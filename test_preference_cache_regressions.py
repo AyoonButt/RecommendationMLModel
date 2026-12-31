@@ -466,6 +466,9 @@ class _ExhaustionPoolCache:
     def mark_shown(self, *args, **kwargs):
         return None
 
+    def invalidate(self, *args, **kwargs):
+        return None
+
 
 class PoolExhaustionFlagTest(unittest.TestCase):
 

@@ -915,6 +915,10 @@ class CoreRecommendationsService:
                     logger.info(f"Preview pool fully served for user {user_id}; clearing seen and restarting rotation")
                     pool_exhausted = True
                     self.pool_cache.clear_shown(user_id, "posts", fingerprint)
+                    # Drop stale pool vectors too: fresh SQL excludes posts the
+                    # user has interacted with, but cached pool entries could
+                    # otherwise re-surface them after the seen-set clear.
+                    self.pool_cache.invalidate(user_id, pool_key)
                     candidate_data = self._fetch_fresh_candidates(
                         user_id=user_id,
                         fetch_limit=fetch_limit,
@@ -1124,6 +1128,7 @@ class CoreRecommendationsService:
                     logger.info(f"Post pool fully served for user {user_id}; clearing seen and restarting rotation")
                     pool_exhausted = True
                     self.pool_cache.clear_shown(user_id, "posts", fingerprint)
+                    self.pool_cache.invalidate(user_id, "posts")
                     candidate_data = self._fetch_fresh_candidates(
                         user_id=user_id,
                         fetch_limit=fetch_limit,
@@ -2233,10 +2238,11 @@ class CoreRecommendationsService:
                 # signals_applied is true even without RL so Spring's ack is truthful.
                 return self.process_title_tracking_status(request_data)
 
-            if interaction_type == 'not_interested':
-                # The candidate pool survives for 24h (up to 200 posts per user).
-                # Purge the dismissed post so it cannot resurface many requests
-                # later, even if mark_shown raced with this request.
+            if interaction_type in (
+                'not_interested', 'like', 'save', 'watchlist_add'
+            ):
+                # Any consumed interaction must not resurface from the 24h
+                # candidate pool (even after a rotation clears the shown set).
                 if self.pool_enabled:
                     fingerprint = self._current_pool_fingerprint(user_id)
                     for content_type in ('posts', 'trailers'):
